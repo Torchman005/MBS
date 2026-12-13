@@ -44,14 +44,14 @@ ALPHA_MATS = {
 }
 
 DEFAULT_ACL_CLIPS = [
-    ('idle',    'A_actor_jsspsi_dialog_state_idle_loop'),
-    ('ui_idle', 'A_actor_jsspsi_ui_relax_loop'),
-    ('show',    'A_actor_jsspsi_ui_relax_sp_01'),
-    ('nod',     'A_actor_jsspsi_dialog_virtual_single_idle_nod'),
-    ('shake',   'A_actor_jsspsi_dialog_virtual_single_idle_shake'),
-    ('think',   'A_actor_jsspsi_dialog_virtual_state_think1_loop'),
-    ('wave',    'A_actor_jsspsi_dialog_single_wave'),
-    ('happy',   'A_actor_jsspsi_ui_relax_sp_02'),
+    ('idle',      'A_actor_jsspsi_ui_relax_loop'),
+    ('show',      'A_actor_jsspsi_ui_relax_sp_01'),
+    ('happy',     'A_actor_jsspsi_ui_relax_sp_02'),
+    ('react',     'A_actor_jsspsi_ui_relax_react'),
+    ('team_idle', 'A_actor_jsspsi_uiteam_idle_01'),
+    ('equip',     'A_actor_jsspsi_ui_overview_to_equip_01'),
+    ('skill',     'A_actor_jsspsi_ui_overview_to_skill_01'),
+    ('weapon',    'A_actor_jsspsi_ui_overview_to_weapon_01'),
 ]
 
 # 坐标转换: 网格空间 (Z-up, -Y-front) -> 运行时空间 (Y-up, +Z-front)
@@ -347,26 +347,48 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
     av_to_bone: dict[int, int] = {av_i: bi for bi, av_i in enumerate(ordered_av)}
     hash_to_bone: dict[int, int] = {skel.m_ID[av_i]: bi for bi, av_i in enumerate(ordered_av)}
 
+    # Compute Avatar world pose (Y-up) for ancestor bones that have no mesh bindPose (e.g. Root, Bip001).
+    av_pose_x = avatar.m_Avatar.m_AvatarSkeletonPose.data.m_X
+    av_world_pose: list[np.ndarray] = [np.eye(4, dtype=np.float64) for _ in range(len(skel.m_ID))]
+    for av_i in range(len(skel.m_ID)):
+        px = av_pose_x[av_i]
+        q = np.array([px.q.x, px.q.y, px.q.z, px.q.w], dtype=np.float64)
+        qn = float(np.linalg.norm(q))
+        if qn > 1e-8:
+            q /= qn
+        else:
+            q = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        x, y, z, w = q
+        R = np.array([
+            [1.0 - 2.0*(y*y + z*z), 2.0*(x*y - z*w),       2.0*(x*z + y*w)],
+            [2.0*(x*y + z*w),       1.0 - 2.0*(x*x + z*z), 2.0*(y*z - x*w)],
+            [2.0*(x*z - y*w),       2.0*(y*z + x*w),       1.0 - 2.0*(x*x + y*y)],
+        ], dtype=np.float64)
+        L = np.eye(4, dtype=np.float64)
+        L[:3, :3] = R @ np.diag([px.s.x, px.s.y, px.s.z])
+        L[:3, 3] = [px.t.x, px.t.y, px.t.z]
+        p_av = skel.m_Node[av_i].m_ParentId
+        av_world_pose[av_i] = (av_world_pose[p_av] @ L) if p_av >= 0 else L
+
     # Compute inv_bind in Y-up runtime space for every bone in closure:
     # For bones with mesh bindPose: inv_bind_yup = bindPose @ R4.T
-    # For ancestor bones without bindPose (e.g. Root, Bip001): inv_bind_yup = I4
+    # For ancestor bones without bindPose (e.g. Root, Bip001): inv(av_world_pose)
     bone_names: list[str] = []
     bone_parents: list[int] = []
-    # Compute world rest matrices directly in Y-up space:
-    # Unity Transform hierarchy is already Y-up (Root carries the -90 deg X rotation),
-    # while mesh bindPose matrices are in Z-up mesh space -> R4_ZUP_TO_YUP @ inv(bindPose).
-    bone_world_rest: list[np.ndarray] = [np.eye(4, dtype=np.float64)] * len(ordered_pids)
-    for i, pid in enumerate(ordered_pids):
-        par = bone_parents[i]
-        if pid in inv_bind_by_pid:
-            bone_world_rest[i] = R4_ZUP_TO_YUP @ np.linalg.inv(inv_bind_by_pid[pid])
-        else:
-            loc = tr_local_mat(pid)
-            bone_world_rest[i] = (bone_world_rest[par] @ loc) if par >= 0 else loc
+    bone_inv_binds: list[np.ndarray] = []
+    bone_world_rest: list[np.ndarray] = []
+    bone_local_rest: list[np.ndarray] = []
 
-    bone_inv_bind: list[np.ndarray] = [np.linalg.inv(W) for W in bone_world_rest]
+    for bi, av_i in enumerate(ordered_av):
+        h = skel.m_ID[av_i]
+        full_name = tos.get(h, f'bone_{bi}')
+        leaf = full_name.rsplit('/', 1)[-1] if full_name else f'bone_{bi}'
+        p_av = skel.m_Node[av_i].m_ParentId
+        p_bi = av_to_bone.get(p_av, -1)
+        if h in bindpose_by_hash:
+            inv_b = bindpose_by_hash[h] @ R4_ZUP_TO_YUP.T
         else:
-            inv_b = np.eye(4, dtype=np.float64)
+            inv_b = np.linalg.inv(av_world_pose[av_i])
         w_rest = np.linalg.inv(inv_b)
         local_rest = w_rest if p_bi < 0 else (bone_inv_binds[p_bi] @ w_rest)
         bone_names.append(leaf)
@@ -545,6 +567,117 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
             ('Bip001_R_UpperArm', (0.0, 0.0, 1.0), [0.0,  10.0, -4.0, 10.0, 0.0]),
         ]),
     ]
+    # Decode real Arknights: Endfield full-body ACL v2.1.0 clips when work/acl_decode.exe is present
+    acl_exe = os.path.join('work', 'acl_decode.exe')
+    if os.path.isfile(acl_exe):
+        wanted_names = {aname for _, aname in DEFAULT_ACL_CLIPS}
+        acl_clips_raw: dict[str, tuple[bytes, list[int]]] = {}
+        for root, _, files in os.walk(assets_dir):
+            for fn in files:
+                if not fn.endswith('.unityfs'):
+                    continue
+                cenv = UnityPy.load(os.path.join(root, fn))
+                for obj in cenv.objects:
+                    if [invalid URL] == 'AnimationClip':
+                        d = [invalid URL]_typetree()
+                        aname = d.get('m_Name', '')
+                        if aname in wanted_names and aname not in acl_clips_raw:
+                            tbuf = bytes(d.get('m_AclCompressedBuffer', {}).get('TransformBufferData', b''))
+                            gb = d.get('m_ClipBindingConstant', {}).get('genericBindings', [])
+                            t_hashes: list[int] = []
+                            seen_h: set[int] = set()
+                            for b in gb:
+                                if b.get('typeID') == 4:
+                                    ph = int(b['path'])
+                                    if ph not in seen_h:
+                                        seen_h.add(ph)
+                                        t_hashes.append(ph)
+                            if len(tbuf) >= 28 and t_hashes:
+                                acl_clips_raw[aname] = (tbuf, t_hashes)
+
+        if acl_clips_raw:
+            rest_q = [mat3_to_quat(_orthonormal_rot(M)) for M in bone_local_rest]
+            rest_t = [M[:3, 3].copy() for M in bone_local_rest]
+            proc_clips = list(clips_data)
+            acl_baked: list[tuple[str, float, list[bytes]]] = []
+            baked_names: set[str] = set()
+
+            with tempfile.TemporaryDirectory(prefix='petpack_acl_') as tmpd:
+                for cname, aname in DEFAULT_ACL_CLIPS:
+                    entry = acl_clips_raw.get(aname)
+                    if not entry:
+                        continue
+                    tbuf, t_hashes = entry
+                    in_bin = os.path.join(tmpd, f'{cname}.acl')
+                    out_bin = os.path.join(tmpd, f'{cname}.raw')
+                    with open(in_bin, 'wb') as f:
+                        f.write(tbuf)
+                    [invalid URL]([acl_exe, in_bin, out_bin, '30'], check=True)
+                    with open(out_bin, 'rb') as f:
+                        magic, nt, ns, _rate, dur = struct.unpack('<IIIff', [invalid URL](20))
+                        assert magic == 0x444C4341, f'bad acl_decode magic: {magic:#x}'
+                        flags = np.frombuffer([invalid URL](nt), dtype=np.uint8)
+                        times = np.frombuffer([invalid URL](ns * 4), dtype=np.float32)
+                        frames = np.frombuffer([invalid URL](ns * nt * 10 * 4), dtype=np.float32).reshape(ns, nt, 10)
+
+                    t_bytes = times.astype('<f4').tobytes()
+                    t2_bytes = np.array([0.0, float(dur)], dtype='<f4').tobytes()
+                    chs: list[bytes] = []
+                    for ti in range(min(nt, len(t_hashes))):
+                        bi = hash_to_bone.get(t_hashes[ti])
+                        if bi is None or bi == 0:
+                            continue
+                        fl = int(flags[ti])
+                        if fl & 1:
+                            qs = frames[:, ti, 0:4].astype(np.float64).copy()
+                            norms = np.linalg.norm(qs, axis=1, keepdims=True)
+                            qs = np.divide(qs, np.where(norms > 1e-8, norms, 1.0))
+                            for k in range(1, ns):
+                                if float([invalid URL](qs[k], qs[k - 1])) < 0.0:
+                                    qs[k] = -qs[k]
+                            if float(np.min(np.abs(qs @ rest_q[bi]))) < 0.9999995:
+                                ch = bytearray(struct.pack('<4I', bi, 1, 0, ns))
+                                ch += t_bytes
+                                ch += qs.astype('<f4').tobytes()
+                                chs.append(bytes(ch))
+                        elif abs(float(rest_q[bi][3])) < 0.9999995:
+                            # ACL skipped identity rotation; emit constant identity so rest pose doesn't leak
+                            ch = bytearray(struct.pack('<4I', bi, 1, 0, 2))
+                            ch += t2_bytes
+                            ch += np.array([[0, 0, 0, 1], [0, 0, 0, 1]], dtype='<f4').tobytes()
+                            chs.append(bytes(ch))
+
+                        if fl & 2:
+                            ts = frames[:, ti, 4:7].astype(np.float64)
+                            if float(np.max(np.abs(ts - rest_t[bi]))) > 1e-4:
+                                ch = bytearray(struct.pack('<4I', bi, 0, 0, ns))
+                                ch += t_bytes
+                                ch += ts.astype('<f4').tobytes()
+                                chs.append(bytes(ch))
+                        elif float(np.max(np.abs(rest_t[bi]))) > 1e-4:
+                            ch = bytearray(struct.pack('<4I', bi, 0, 0, 2))
+                            ch += t2_bytes
+                            ch += np.zeros((2, 3), dtype='<f4').tobytes()
+                            chs.append(bytes(ch))
+
+                        if fl & 4:
+                            ss = frames[:, ti, 7:10].astype(np.float64)
+                            if float(np.max(np.abs(ss - 1.0))) > 1e-3:
+                                ch = bytearray(struct.pack('<4I', bi, 2, 0, ns))
+                                ch += t_bytes
+                                ch += ss.astype('<f4').tobytes()
+                                chs.append(bytes(ch))
+
+                    acl_baked.append((cname, float(dur), chs))
+                    baked_names.add(cname)
+
+            # Append remaining procedural clips (e.g. nod/shake/wave) not replaced by ACL
+            for pc in proc_clips:
+                if pc[0] not in baked_names:
+                    acl_baked.append(pc)
+            if acl_baked:
+                clips_data = acl_baked
+
     anim_buf = bytearray(struct.pack('<I', len(clips_data)))
     for cname, dur, chs in clips_data:
         coff = add_str(cname)

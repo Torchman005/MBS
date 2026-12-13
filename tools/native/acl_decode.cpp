@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
     }
 
     const uint32_t num_tracks = tracks->get_num_tracks();
-    const uint32_t src_samples = tracks->get_num_samples();
+    const uint32_t src_samples = tracks->get_num_samples_per_track();
     const float src_rate = tracks->get_sample_rate();
     const float duration = tracks->get_duration();
 
