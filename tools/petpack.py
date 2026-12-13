@@ -1,0 +1,567 @@
+"""从解包后的 UnityFS 资产导出 .petpack v1 文件。
+
+用法:
+  python tools/petpack.py --assets work/assets/jsspsi --out work/jsspsi.petpack [--max-tex 1024]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+import sys
+from typing import Any
+
+import numpy as np
+import UnityPy
+from PIL import Image
+from UnityPy.helpers import MeshHelper
+
+TAG = lambda s: s.encode('ascii')
+
+# 9 个带漫反射贴图的核心 LOD0 网格 -> 材质名
+DEFAULT_MESH_MATS = {
+    'S_actor_jsspsi_body_01_lod0': 'M_actor_jsspsi_body_01',
+    'S_actor_jsspsi_face_01_lod0': 'M_actor_jsspsi_face_01',
+    'S_actor_jsspsi_brow_01_lod0': 'M_actor_jsspsi_brow_01',
+    'S_actor_jsspsi_iris_01_lod0': 'M_actor_jsspsi_iris_01',
+    'S_actor_jsspsi_hair_01_lod0': 'M_actor_jsspsi_hair_01',
+    'S_actor_jsspsi_cloth_01_lod0': 'M_actor_jsspsi_cloth_01',
+    'S_actor_jsspsi_cloth_02_lod0': 'M_actor_jsspsi_cloth_02',
+    'S_actor_jsspsi_cloth_03_lod0': 'M_actor_jsspsi_cloth_03',
+    'S_actor_jsspsi_cloth_07_lod0': 'M_actor_jsspsi_cloth_04',
+}
+
+# Alpha-blended / cutout materials (alpha_mode=1) vs opaque (alpha_mode=0)
+ALPHA_MATS = {
+    'M_actor_jsspsi_brow_01',
+    'M_actor_jsspsi_iris_01',
+    'M_actor_jsspsi_hair_01',
+    'M_actor_jsspsi_hairt_01',
+    'M_actor_jsspsi_cloth_02',
+}
+
+# 坐标转换: 网格空间 (Z-up, -Y-front) -> 运行时空间 (Y-up, +Z-front)
+# x' = x, y' = z, z' = -y (绕 X 轴 +90 度, det = +1, 保持三角形绕序)
+R_ZUP_TO_YUP = np.array([
+    [1.0,  0.0, 0.0],
+    [0.0,  0.0, 1.0],
+    [0.0, -1.0, 0.0],
+], dtype=np.float64)
+
+R4_ZUP_TO_YUP = np.eye(4, dtype=np.float64)
+R4_ZUP_TO_YUP[:3, :3] = R_ZUP_TO_YUP
+
+
+def pad4(b: bytes) -> bytes:
+    return b + b'\0' * ((4 - len(b) % 4) % 4)
+
+
+def make_chunk(tag: str, payload: bytes) -> bytes:
+    return TAG(tag) + struct.pack('<I', len(payload)) + pad4(payload)
+
+
+def bind_to_mat(b: Any) -> np.ndarray:
+    return np.array([
+        [b.e00, b.e01, b.e02, b.e03],
+        [b.e10, b.e11, b.e12, b.e13],
+        [b.e20, b.e21, b.e22, b.e23],
+        [b.e30, b.e31, b.e32, b.e33],
+    ], dtype=np.float64)
+
+
+def quat_to_mat3(q: np.ndarray) -> np.ndarray:
+    x, y, z, w = q
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return np.array([
+        [1 - 2 * (yy + zz), 2 * (xy - wz),     2 * (xz + wy)],
+        [2 * (xy + wz),     1 - 2 * (xx + zz), 2 * (yz - wx)],
+        [2 * (xz - wy),     2 * (yz + wx),     1 - 2 * (xx + yy)],
+    ], dtype=np.float64)
+
+
+def mat3_to_quat(m: np.ndarray) -> np.ndarray:
+    tr = m[0, 0] + m[1, 1] + m[2, 2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (m[2, 1] - m[1, 2]) / s
+        y = (m[0, 2] - m[2, 0]) / s
+        z = (m[1, 0] - m[0, 1]) / s
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+        w = (m[2, 1] - m[1, 2]) / s
+        x = 0.25 * s
+        y = (m[0, 1] + m[1, 0]) / s
+        z = (m[0, 2] + m[2, 0]) / s
+    elif m[1, 1] > m[2, 2]:
+        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+        w = (m[0, 2] - m[2, 0]) / s
+        x = (m[0, 1] + m[1, 0]) / s
+        y = 0.25 * s
+        z = (m[1, 2] + m[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+        w = (m[1, 0] - m[0, 1]) / s
+        x = (m[0, 2] + m[2, 0]) / s
+        y = (m[1, 2] + m[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([x, y, z, w], dtype=np.float64)
+    n = np.linalg.norm(q)
+    return q / n if n > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    q = np.array([
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ], dtype=np.float64)
+    n = np.linalg.norm(q)
+    return q / n if n > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def axis_angle_quat(axis: tuple[float, float, float], deg: float) -> np.ndarray:
+    ax = np.array(axis, dtype=np.float64)
+    n = np.linalg.norm(ax)
+    if n < 1e-12:
+        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    ax /= n
+    half = math.radians(deg) * 0.5
+    s = math.sin(half)
+    return np.array([ax[0] * s, ax[1] * s, ax[2] * s, math.cos(half)], dtype=np.float64)
+
+
+def compute_smooth_normals(verts: np.ndarray, indices: np.ndarray) -> np.ndarray:
+    tris = indices.reshape(-1, 3)
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    nrm = np.zeros_like(verts, dtype=np.float64)
+    np.add.at(nrm, tris[:, 0], fn)
+    np.add.at(nrm, tris[:, 1], fn)
+    np.add.at(nrm, tris[:, 2], fn)
+    lens = np.linalg.norm(nrm, axis=1, keepdims=True)
+    good = lens[:, 0] > 1e-10
+    nrm[good] /= lens[good]
+    nrm[~good] = np.array([0.0, 0.0, 1.0])
+    return nrm.astype(np.float32)
+
+
+def load_textures_and_materials(assets_dir: str, max_tex: int) -> tuple[dict[str, tuple[str, Image.Image]], dict[str, str]]:
+    manifest_path = os.path.join(assets_dir, 'manifest.json')
+    manifest = json.load(open(manifest_path, encoding='utf-8'))
+
+    tex_by_cab: dict[tuple[str, int], tuple[str, Image.Image]] = {}
+    tex_by_name: dict[str, tuple[str, Image.Image]] = {}
+    mat_to_tex_name: dict[str, str] = {}
+
+    # Pass 1: collect Texture2D
+    for row in manifest:
+        if row.get('kind') != 'unityfs':
+            continue
+        fp = os.path.join(assets_dir, row['out'])
+        if not os.path.isfile(fp):
+            continue
+        env = UnityPy.load(fp)
+        for o in env.objects:
+            if o.type.name == 'Texture2D':
+                t = o.read()
+                if not t.m_Name.endswith('_D'):
+                    continue
+                img = t.image.convert('RGBA')
+                if max_tex > 0 and (img.width > max_tex or img.height > max_tex):
+                    img = img.resize(
+                        (min(img.width, max_tex), min(img.height, max_tex)),
+                        Image.Resampling.LANCZOS,
+                    )
+                key = (o.assets_file.name.lower(), o.path_id)
+                tex_by_cab[key] = (t.m_Name, img)
+                tex_by_name[t.m_Name] = (t.m_Name, img)
+
+    # Pass 2: resolve Material -> _BaseMap
+    for row in manifest:
+        if row.get('kind') != 'unityfs':
+            continue
+        fp = os.path.join(assets_dir, row['out'])
+        if not os.path.isfile(fp):
+            continue
+        env = UnityPy.load(fp)
+        for o in env.objects:
+            if o.type.name == 'Material':
+                mat = o.read()
+                envs = dict(mat.m_SavedProperties.m_TexEnvs)
+                bm = envs.get('_BaseMap') or envs.get('_MainTex')
+                if bm and bm.m_Texture.file_id > 0:
+                    ext = o.assets_file.externals[bm.m_Texture.file_id - 1].path
+                    cab = ext.split('/')[-1].lower()
+                    hit = tex_by_cab.get((cab, bm.m_Texture.path_id))
+                    if hit:
+                        mat_to_tex_name[mat.m_Name] = hit[0]
+
+    return tex_by_name, mat_to_tex_name
+
+
+def find_fbx_bundle(assets_dir: str) -> str:
+    manifest = json.load(open(os.path.join(assets_dir, 'manifest.json'), encoding='utf-8'))
+    for row in manifest:
+        if row.get('kind') != 'unityfs':
+            continue
+        for a in row.get('assets', ()):
+            if a.endswith('sk_actor_jsspsi_01.fbx'):
+                return os.path.join(assets_dir, row['out'])
+    raise FileNotFoundError('sk_actor_jsspsi_01.fbx bundle not found in manifest.json')
+
+
+def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[str, Any]:
+    tex_by_name, mat_to_tex_name = load_textures_and_materials(assets_dir, max_tex)
+    fbx_path = find_fbx_bundle(assets_dir)
+    env = UnityPy.load(fbx_path)
+
+    avatar = None
+    meshes_by_name: dict[str, Any] = {}
+    for o in env.objects:
+        if o.type.name == 'Avatar':
+            avatar = o.read()
+        elif o.type.name == 'Mesh':
+            m = o.read()
+            if m.m_Name in DEFAULT_MESH_MATS:
+                meshes_by_name[m.m_Name] = m
+
+    if avatar is None:
+        raise RuntimeError('Avatar not found in FBX bundle')
+
+    skel = avatar.m_Avatar.m_AvatarSkeleton.data
+    tos = dict(avatar.m_TOS)
+    id_to_av_idx = {skel.m_ID[i]: i for i in range(len(skel.m_ID))}
+
+    # Collect bindPoses across selected meshes (all meshes share identical bindPoses for shared bone hashes)
+    bindpose_by_hash: dict[int, np.ndarray] = {}
+    used_hashes: set[int] = set()
+    mesh_records: list[dict[str, Any]] = []
+
+    for mname, mat_name in DEFAULT_MESH_MATS.items():
+        m = meshes_by_name.get(mname)
+        if m is None:
+            print(f'[petpack] WARN: missing mesh {mname}', file=sys.stderr)
+            continue
+        mh = MeshHelper.MeshHandler(m)
+        mh.process()
+
+        verts_raw = np.asarray(mh.m_Vertices, dtype=np.float64)
+        if verts_raw.ndim != 2 or verts_raw.shape[1] != 3 or len(verts_raw) == 0:
+            continue
+        tris_sub = mh.get_triangles()
+        idx_list = [i for sub in tris_sub for tri in sub for i in tri]
+        if not idx_list:
+            continue
+        indices = np.asarray(idx_list, dtype=np.uint32)
+
+        # Transform positions from Z-up/-Y-front to Y-up/+Z-front
+        pos = (verts_raw @ R_ZUP_TO_YUP.T).astype(np.float32)
+        nrm = compute_smooth_normals(pos, indices)
+
+        # UVs: flip V from Unity bottom-left to D3D11 top-left
+        if mh.m_UV0 is not None and len(mh.m_UV0) == len(pos):
+            uv = np.asarray(mh.m_UV0, dtype=np.float32).copy()
+            uv[:, 1] = 1.0 - uv[:, 1]
+        else:
+            uv = np.zeros((len(pos), 2), dtype=np.float32)
+
+        # Bone hashes & bindPoses
+        hashes = list(m.m_BoneNameHashes)
+        bps = list(m.m_BindPose)
+        for h, bp in zip(hashes, bps):
+            if h not in bindpose_by_hash:
+                bindpose_by_hash[h] = bind_to_mat(bp)
+
+        # Weights & local bone indices
+        nverts = len(pos)
+        bi_raw = mh.m_BoneIndices
+        bw_raw = mh.m_BoneWeights
+        local_joints = np.zeros((nverts, 4), dtype=np.int32)
+        weights = np.zeros((nverts, 4), dtype=np.float32)
+        if bi_raw is not None and len(bi_raw) == nverts:
+            bi_arr = np.asarray(bi_raw, dtype=np.int32)
+            cols = min(4, bi_arr.shape[1])
+            local_joints[:, :cols] = bi_arr[:, :cols]
+            if bw_raw is not None and len(bw_raw) == nverts:
+                bw_arr = np.asarray(bw_raw, dtype=np.float64)
+                wcols = min(4, bw_arr.shape[1])
+                w_tmp = np.zeros((nverts, 4), dtype=np.float64)
+                w_tmp[:, :wcols] = np.maximum(bw_arr[:, :wcols], 0.0)
+                wsum = w_tmp.sum(axis=1, keepdims=True)
+                zero_mask = wsum[:, 0] <= 1e-12
+                w_tmp[~zero_mask] /= wsum[~zero_mask]
+                w_tmp[zero_mask, 0] = 1.0
+                weights = w_tmp.astype(np.float32)
+            else:
+                # Rigidly bound to single bone (e.g. iris_01)
+                weights[:, 0] = 1.0
+        else:
+            weights[:, 0] = 1.0
+
+        # Record which bone hashes are actually referenced
+        for jcol in range(4):
+            mask = weights[:, jcol] > 1e-6
+            if np.any(mask):
+                for li in np.unique(local_joints[mask, jcol]):
+                    if 0 <= li < len(hashes):
+                        used_hashes.add(hashes[int(li)])
+
+        mesh_records.append({
+            'name': mname,
+            'mat_name': mat_name,
+            'pos': pos,
+            'nrm': nrm,
+            'uv': uv,
+            'local_joints': local_joints,
+            'weights': weights,
+            'hashes': hashes,
+            'indices': indices,
+        })
+
+    # Build closed skeleton subset from Avatar hierarchy
+    closure_av: set[int] = set()
+    for h in used_hashes:
+        av_idx = id_to_av_idx.get(h)
+        while av_idx is not None and av_idx >= 0 and av_idx not in closure_av:
+            closure_av.add(av_idx)
+            av_idx = skel.m_Node[av_idx].m_ParentId
+
+    # Order topologically (Avatar indices are already parent < child)
+    ordered_av = sorted(closure_av)
+    av_to_bone: dict[int, int] = {av_i: bi for bi, av_i in enumerate(ordered_av)}
+    hash_to_bone: dict[int, int] = {skel.m_ID[av_i]: bi for bi, av_i in enumerate(ordered_av)}
+
+    # Compute inv_bind in Y-up runtime space for every bone in closure:
+    # For bones with mesh bindPose: inv_bind_yup = bindPose @ R4.T
+    # For ancestor bones without bindPose (e.g. Root, Bip001): inv_bind_yup = I4
+    bone_names: list[str] = []
+    bone_parents: list[int] = []
+    bone_inv_binds: list[np.ndarray] = []
+    bone_world_rest: list[np.ndarray] = []
+    bone_local_rest: list[np.ndarray] = []
+
+    for bi, av_i in enumerate(ordered_av):
+        h = skel.m_ID[av_i]
+        full_name = tos.get(h, f'bone_{bi}')
+        leaf = full_name.rsplit('/', 1)[-1] if full_name else f'bone_{bi}'
+        p_av = skel.m_Node[av_i].m_ParentId
+        p_bi = av_to_bone.get(p_av, -1)
+        if h in bindpose_by_hash:
+            inv_b = bindpose_by_hash[h] @ R4_ZUP_TO_YUP.T
+        else:
+            inv_b = np.eye(4, dtype=np.float64)
+        w_rest = np.linalg.inv(inv_b)
+        local_rest = w_rest if p_bi < 0 else (bone_inv_binds[p_bi] @ w_rest)
+        bone_names.append(leaf)
+        bone_parents.append(p_bi)
+        bone_inv_binds.append(inv_b)
+        bone_world_rest.append(w_rest)
+        bone_local_rest.append(local_rest)
+
+    # String table builder
+    strs = bytearray()
+    str_cache: dict[str, int] = {}
+
+    def add_str(s: str) -> int:
+        if s not in str_cache:
+            str_cache[s] = len(strs)
+            strs.extend(s.encode('utf-8') + b'\0')
+        return str_cache[s]
+
+    # Build TEXT and MATL tables
+    used_mat_names = list(dict.fromkeys(r['mat_name'] for r in mesh_records))
+    tex_list: list[tuple[str, Image.Image]] = []
+    tex_name_to_idx: dict[str, int] = {}
+    mat_list: list[tuple[int, tuple[float, float, float, float], int]] = []
+    mat_name_to_idx: dict[str, int] = {}
+
+    for mname in used_mat_names:
+        tname = mat_to_tex_name.get(mname)
+        tidx = -1
+        if tname and tname in tex_by_name:
+            if tname not in tex_name_to_idx:
+                tex_name_to_idx[tname] = len(tex_list)
+                tex_list.append(tex_by_name[tname])
+            tidx = tex_name_to_idx[tname]
+        alpha_mode = 1 if mname in ALPHA_MATS else 0
+        mat_name_to_idx[mname] = len(mat_list)
+        mat_list.append((tidx, (1.0, 1.0, 1.0, 1.0), alpha_mode))
+
+    # Build MESH chunks
+    mesh_chunks: list[bytes] = []
+    min_y = 1e9
+    max_y = -1e9
+    total_verts = 0
+    total_tris = 0
+    for rec in mesh_records:
+        pos = rec['pos']
+        nrm = rec['nrm']
+        uv = rec['uv']
+        indices = rec['indices']
+        hashes = rec['hashes']
+        local_joints = rec['local_joints']
+        weights = rec['weights']
+
+        min_y = min(min_y, float(pos[:, 1].min()))
+        max_y = max(max_y, float(pos[:, 1].max()))
+        total_verts += len(pos)
+        total_tris += len(indices) // 3
+
+        # Remap local joint indices -> global skeleton bone indices
+        lut = np.zeros(max(1, len(hashes)), dtype=np.uint16)
+        for li, h in enumerate(hashes):
+            lut[li] = hash_to_bone.get(h, 0)
+        clamped = np.clip(local_joints, 0, len(lut) - 1)
+        joints = lut[clamped].astype('<u2')
+
+        mat_idx = mat_name_to_idx[rec['mat_name']]
+        buf = bytearray()
+        buf += struct.pack('<IIIII', len(pos), len(indices), 7, mat_idx, 0)
+        buf += pos.astype('<f4').tobytes()
+        buf += nrm.astype('<f4').tobytes()
+        buf += uv.astype('<f4').tobytes()
+        buf += joints.tobytes()
+        buf += weights.astype('<f4').tobytes()
+        buf += indices.astype('<u4').tobytes()
+        mesh_chunks.append(make_chunk('MESH', bytes(buf)))
+
+    # Build SKEL chunk (column-major Mat4: m[col*4 + row] == Fortran order of row-major matrix)
+    skel_buf = bytearray(struct.pack('<I', len(bone_names)))
+    for bi, (name, parent, inv_b) in enumerate(zip(bone_names, bone_parents, bone_inv_binds)):
+        off = add_str(name)
+        col_major = np.asfortranarray(inv_b, dtype='<f4').ravel(order='F')
+        skel_buf += struct.pack('<Ii', off, parent) + col_major.tobytes()
+
+    # Build procedural ANIM clips ('idle' breathing + gentle sway, 'nod' greeting)
+    name_to_bi = {nm: i for i, nm in enumerate(bone_names)}
+
+    def make_rot_channel(bi: int, times: list[float], delta_quats: list[np.ndarray]) -> bytes:
+        # Compose rest local rotation with delta rotation
+        # Extract rest rotation from bone_local_rest[bi]
+        R0 = bone_local_rest[bi][:3, :3]
+        # Orthonormalize R0 (remove scale)
+        sx = np.linalg.norm(R0[:, 0])
+        sy = np.linalg.norm(R0[:, 1])
+        sz = np.linalg.norm(R0[:, 2])
+        Rn = np.column_stack([
+            R0[:, 0] / max(sx, 1e-8),
+            R0[:, 1] / max(sy, 1e-8),
+            R0[:, 2] / max(sz, 1e-8),
+        ])
+        q0 = mat3_to_quat(Rn)
+        ch = bytearray()
+        ch += struct.pack('<4I', bi, 1, 0, len(times))  # path=1 (rotation), interp=0 (linear)
+        ch += struct.pack(f'<{len(times)}f', *times)
+        for dq in delta_quats:
+            q = quat_mul(q0, dq)
+            ch += struct.pack('<4f', float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+        return bytes(ch)
+
+    clips_data: list[tuple[str, float, list[bytes]]] = []
+
+    # Clip 1: idle (4.0s loop: gentle breathing + subtle head/spine sway)
+    idle_chs: list[bytes] = []
+    t_idle = [0.0, 1.0, 2.0, 3.0, 4.0]
+    for bname, axis, degs in [
+        ('Bip001_Spine',  (0.0, 0.0, 1.0), [0.0,  1.2, 0.0, -1.2, 0.0]),
+        ('Bip001_Spine1', (0.0, 0.0, 1.0), [0.0,  1.5, 0.0, -1.5, 0.0]),
+        ('Bip001_Spine2', (0.0, 1.0, 0.0), [0.0,  1.2, 0.0, -1.2, 0.0]),
+        ('Bip001_Neck',   (0.0, 1.0, 0.0), [0.0, -1.0, 0.0,  1.0, 0.0]),
+        ('Bip001_Head',   (0.0, 0.0, 1.0), [0.0,  2.0, 0.0, -2.0, 0.0]),
+    ]:
+        if bname in name_to_bi:
+            idle_chs.append(make_rot_channel(
+                name_to_bi[bname], t_idle, [axis_angle_quat(axis, d) for d in degs]
+            ))
+    clips_data.append(('idle', 4.0, idle_chs))
+
+    # Clip 2: nod (1.2s greeting nod)
+    nod_chs: list[bytes] = []
+    t_nod = [0.0, 0.35, 0.75, 1.2]
+    for bname, axis, degs in [
+        ('Bip001_Neck', (0.0, 0.0, 1.0), [0.0, 6.0, -2.0, 0.0]),
+        ('Bip001_Head', (0.0, 0.0, 1.0), [0.0, 10.0, -3.0, 0.0]),
+    ]:
+        if bname in name_to_bi:
+            nod_chs.append(make_rot_channel(
+                name_to_bi[bname], t_nod, [axis_angle_quat(axis, d) for d in degs]
+            ))
+    clips_data.append(('nod', 1.2, nod_chs))
+
+    anim_buf = bytearray(struct.pack('<I', len(clips_data)))
+    for cname, dur, chs in clips_data:
+        coff = add_str(cname)
+        anim_buf += struct.pack('<IfI', coff, dur, len(chs))
+        for ch in chs:
+            anim_buf += ch
+
+    # Build TEXT chunk
+    text_buf = bytearray(struct.pack('<I', len(tex_list)))
+    for _tname, img in tex_list:
+        rgba = img.tobytes('raw', 'RGBA')
+        text_buf += struct.pack('<III', img.width, img.height, 0) + rgba
+
+    # Build MATL chunk
+    matl_buf = bytearray(struct.pack('<I', len(mat_list)))
+    for tidx, tint, amode in mat_list:
+        matl_buf += struct.pack('<i4fBBBB', tidx, *tint, amode, 0, 0, 0)
+
+    # Build META chunk
+    height_m = max(0.1, max_y - min_y) if max_y > min_y else 1.65
+    meta_buf = struct.pack('<fff', 1.0, height_m, 0.0)
+
+    all_chunks = (
+        mesh_chunks
+        + [
+            make_chunk('SKEL', bytes(skel_buf)),
+            make_chunk('ANIM', bytes(anim_buf)),
+            make_chunk('TEXT', bytes(text_buf)),
+            make_chunk('MATL', bytes(matl_buf)),
+            make_chunk('STRS', bytes(strs)),
+            make_chunk('META', meta_buf),
+        ]
+    )
+    header = TAG('PTPK') + struct.pack('<HHI', 1, 0, len(all_chunks))
+    blob = header + b''.join(all_chunks)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, 'wb') as f:
+        f.write(blob)
+
+    return {
+        'out': out_path,
+        'bytes': len(blob),
+        'meshes': len(mesh_chunks),
+        'verts': total_verts,
+        'tris': total_tris,
+        'bones': len(bone_names),
+        'textures': len(tex_list),
+        'materials': len(mat_list),
+        'clips': [c[0] for c in clips_data],
+        'height_m': round(height_m, 3),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description='Export UnityFS character assets to .petpack v1')
+    ap.add_argument('--assets', default='work/assets/jsspsi', help='fetch_assets.py 输出目录')
+    ap.add_argument('--out', default='work/jsspsi.petpack', help='输出 .petpack 路径')
+    ap.add_argument('--max-tex', type=int, default=1024, help='贴图最大边长 (0=不缩放)')
+    args = ap.parse_args(argv)
+    info = build_petpack(args.assets, args.out, args.max_tex)
+    print(json.dumps(info, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

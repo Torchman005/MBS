@@ -9,6 +9,13 @@
 *.resS
 *.ress
 *.unity3d
+*.ab
+*.unityfs
+*.petpack
+*.glb
+*.bmp
+/work/
+/dist/
 
 # ---- 本地路径与凭据 ----
 /local/
