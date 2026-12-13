@@ -169,7 +169,25 @@ void test_windowed_smoke() {
         return;
     }
 
-    CHECK(pet_host_native_window(host) != nullptr);
+    HWND hwnd = static_cast<HWND>(pet_host_native_window(host));
+    CHECK(hwnd != nullptr);
+    if (hwnd) {
+        // Ctrl + Left-Click initiates window dragging (not camera orbit)
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_CONTROL | MK_LBUTTON, MAKELPARAM(100, 100));
+        CHECK(host->window.dragging);
+        CHECK(!host->window.orbiting);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(100, 100));
+        CHECK(!host->window.dragging);
+        CHECK(!host->window.orbiting);
+
+        // Ctrl + Left-Double-Click also drags instead of resetting camera
+        host->window.camera.yaw_deg = 25.0f;
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, MK_CONTROL | MK_LBUTTON, MAKELPARAM(100, 100));
+        CHECK(host->window.dragging);
+        CHECK(std::fabs(host->window.camera.yaw_deg - 25.0f) < 1e-5f);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(100, 100));
+        host->window.camera = pethost::OrbitCamera{};
+    }
     int rc = pet_host_run(host);
     CHECK(rc == PET_OK);
     CHECK(pet_host_last_frame_ms(host) >= 0.0);

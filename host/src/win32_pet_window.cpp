@@ -86,7 +86,8 @@ LRESULT CALLBACK pet_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_LBUTTONDOWN:
-        if (GetKeyState(VK_MENU) < 0 && win->parent_hwnd == nullptr) {
+        if (((wParam & MK_CONTROL) != 0 || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) &&
+            win->parent_hwnd == nullptr) {
             POINT cursor{}; RECT rc{};
             if (GetCursorPos(&cursor) && GetWindowRect(hwnd, &rc)) {
                 win->dragging = true;
@@ -106,6 +107,18 @@ LRESULT CALLBACK pet_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_LBUTTONDBLCLK:
+        if (((wParam & MK_CONTROL) != 0 || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) &&
+            win->parent_hwnd == nullptr) {
+            POINT cursor{}; RECT rc{};
+            if (GetCursorPos(&cursor) && GetWindowRect(hwnd, &rc)) {
+                win->dragging = true;
+                win->drag_start_cursor_screen = cursor;
+                win->drag_start_window_pos.x = rc.left;
+                win->drag_start_window_pos.y = rc.top;
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
         win->camera = OrbitCamera{};
         win->orbiting = false;
         if (GetCapture() == hwnd) ReleaseCapture();
