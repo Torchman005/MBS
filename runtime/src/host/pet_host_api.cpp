@@ -180,6 +180,7 @@ PET_API int pet_host_tick(pet_host* host) {
         bool want_readback = host->window.click_through_enabled &&
                              !host->window.dragging &&
                              !host->window.orbiting &&
+                             pethost::win32_window_cursor_inside(&host->window);
         bool mask_updated = pethost::dcomp_surface_update_hit_mask(&host->surface, elapsed_since_start, want_readback);
         pethost::win32_window_update_hit_test(&host->window, host->surface.hit_mask, mask_updated);
 
@@ -304,4 +305,5 @@ PET_API int pet_host_reset_camera(pet_host* host) {
     if (!host) return PET_ERR_ARG;
     try { host->window.camera = pethost::OrbitCamera{}; return PET_OK; }
     catch (...) { return PET_ERR_STATE; }
+}
 } // extern "C"

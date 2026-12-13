@@ -157,4 +157,5 @@ int pet_set_gaze_enabled(pet_ctx* ctx, int enabled) {
         pet::update_skin(*ctx);
         return PET_OK;
     });
+}
 } // extern "C"

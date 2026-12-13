@@ -10,7 +10,9 @@ import json
 import math
 import os
 import struct
+import subprocess
 import sys
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -40,6 +42,17 @@ ALPHA_MATS = {
     'M_actor_jsspsi_hairt_01',
     'M_actor_jsspsi_cloth_02',
 }
+
+DEFAULT_ACL_CLIPS = [
+    ('idle',    'A_actor_jsspsi_dialog_state_idle_loop'),
+    ('ui_idle', 'A_actor_jsspsi_ui_relax_loop'),
+    ('show',    'A_actor_jsspsi_ui_relax_sp_01'),
+    ('nod',     'A_actor_jsspsi_dialog_virtual_single_idle_nod'),
+    ('shake',   'A_actor_jsspsi_dialog_virtual_single_idle_shake'),
+    ('think',   'A_actor_jsspsi_dialog_virtual_state_think1_loop'),
+    ('wave',    'A_actor_jsspsi_dialog_single_wave'),
+    ('happy',   'A_actor_jsspsi_ui_relax_sp_02'),
+]
 
 # 坐标转换: 网格空间 (Z-up, -Y-front) -> 运行时空间 (Y-up, +Z-front)
 # x' = x, y' = z, z' = -y (绕 X 轴 +90 度, det = +1, 保持三角形绕序)
@@ -339,18 +352,19 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
     # For ancestor bones without bindPose (e.g. Root, Bip001): inv_bind_yup = I4
     bone_names: list[str] = []
     bone_parents: list[int] = []
-    bone_inv_binds: list[np.ndarray] = []
-    bone_world_rest: list[np.ndarray] = []
-    bone_local_rest: list[np.ndarray] = []
+    # Compute world rest matrices directly in Y-up space:
+    # Unity Transform hierarchy is already Y-up (Root carries the -90 deg X rotation),
+    # while mesh bindPose matrices are in Z-up mesh space -> R4_ZUP_TO_YUP @ inv(bindPose).
+    bone_world_rest: list[np.ndarray] = [np.eye(4, dtype=np.float64)] * len(ordered_pids)
+    for i, pid in enumerate(ordered_pids):
+        par = bone_parents[i]
+        if pid in inv_bind_by_pid:
+            bone_world_rest[i] = R4_ZUP_TO_YUP @ np.linalg.inv(inv_bind_by_pid[pid])
+        else:
+            loc = tr_local_mat(pid)
+            bone_world_rest[i] = (bone_world_rest[par] @ loc) if par >= 0 else loc
 
-    for bi, av_i in enumerate(ordered_av):
-        h = skel.m_ID[av_i]
-        full_name = tos.get(h, f'bone_{bi}')
-        leaf = full_name.rsplit('/', 1)[-1] if full_name else f'bone_{bi}'
-        p_av = skel.m_Node[av_i].m_ParentId
-        p_bi = av_to_bone.get(p_av, -1)
-        if h in bindpose_by_hash:
-            inv_b = bindpose_by_hash[h] @ R4_ZUP_TO_YUP.T
+    bone_inv_bind: list[np.ndarray] = [np.linalg.inv(W) for W in bone_world_rest]
         else:
             inv_b = np.eye(4, dtype=np.float64)
         w_rest = np.linalg.inv(inv_b)
