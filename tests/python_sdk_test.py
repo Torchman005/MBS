@@ -7,12 +7,37 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "sdk" / "python"))
 
 import pet_sdk  # noqa: E402
+
+
+def expect_http_error(fn, code: int = 400) -> None:
+    try:
+        fn()
+    except urllib.error.HTTPError as exc:
+        assert exc.code == code, exc
+    else:
+        raise AssertionError(f"expected HTTP {code}")
+
+
+def expect_bad_json(url: str) -> None:
+    req = urllib.request.Request(
+        url,
+        data=b"{not json",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=5.0)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400, exc
+    else:
+        raise AssertionError("expected HTTP 400 for invalid JSON body")
 
 
 def main() -> int:
@@ -62,6 +87,46 @@ def main() -> int:
                     assert client.set_click_through(False)["enabled"] is False
                     assert client.set_click_through(True)["enabled"] is True
 
+                    # Camera: GET current, POST partial update, reset
+                    cam = client.get_camera()
+                    assert cam["ok"] is True
+                    for key in ("yaw_deg", "pitch_deg", "distance", "target_y"):
+                        assert isinstance(cam[key], (int, float)), key
+                    assert cam["distance"] > 0.0
+
+                    cam = client.set_camera(
+                        yaw_deg=25.0,
+                        pitch_deg=10.0,
+                        distance=2.5,
+                        target_y=1.0,
+                    )
+                    assert abs(cam["yaw_deg"] - 25.0) < 1e-3
+                    assert abs(cam["pitch_deg"] - 10.0) < 1e-3
+                    assert abs(cam["distance"] - 2.5) < 1e-3
+                    assert abs(cam["target_y"] - 1.0) < 1e-3
+
+                    # Omitted fields keep their current value
+                    cam = client.set_camera(pitch_deg=5.0)
+                    assert abs(cam["yaw_deg"] - 25.0) < 1e-3
+                    assert abs(cam["pitch_deg"] - 5.0) < 1e-3
+                    assert abs(cam["distance"] - 2.5) < 1e-3
+                    assert abs(cam["target_y"] - 1.0) < 1e-3
+
+                    cam = client.reset_camera()
+                    assert cam["ok"] is True
+                    assert cam["distance"] > 0.0
+
+                    # Blink / gaze control
+                    assert abs(client.blink(0.75)["weight"] - 0.75) < 1e-6
+                    assert client.blink(-1)["weight"] < 0.0
+                    assert client.set_gaze_enabled(False)["enabled"] is False
+                    assert client.set_gaze_enabled(True)["enabled"] is True
+
+                    st = client.status()
+                    assert st["camera"]["distance"] > 0.0
+                    assert st["blink"] < 0.0
+                    assert st["gaze_enabled"] is True
+
                     # Error path: invalid clip should return HTTP 400
                     try:
                         client.play("nonexistent_clip_xyz")
@@ -75,6 +140,29 @@ def main() -> int:
                         raise AssertionError("expected HTTP 400 for zero look target")
                     except urllib.error.HTTPError as exc:
                         assert exc.code == 400
+
+                    # Error path: non-numeric camera value -> 400
+                    expect_http_error(
+                        lambda: client._req("POST", "/camera", {"yaw_deg": "left"})
+                    )
+                    # Error path: non-finite camera value -> 400
+                    expect_http_error(
+                        lambda: client._req(
+                            "POST", "/camera", {"distance": float("nan")}
+                        )
+                    )
+                    # Error path: /camera/reset with malformed JSON -> 400
+                    expect_bad_json(f"{client.base_url}/camera/reset")
+
+                    # Error path: /blink without weight -> 400
+                    expect_http_error(lambda: client._req("POST", "/blink", {}))
+                    # Error path: blink weight above 1 -> 400
+                    expect_http_error(lambda: client.blink(1.5))
+
+                    # Error path: /gaze with non-boolean enabled -> 400
+                    expect_http_error(
+                        lambda: client._req("POST", "/gaze", {"enabled": "yes"})
+                    )
 
                     assert client.quit()["quitting"] is True
                 except BaseException as exc:  # noqa: BLE001

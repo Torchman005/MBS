@@ -103,15 +103,58 @@ int pet_set_look_target(pet_ctx* ctx, float x, float y, float z) {
     return guarded([&]() -> int {
         if (!ctx || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
             return fail(PET_ERR_ARG, "invalid pet_set_look_target argument");
-        if (!ctx->loaded || ctx->look_bone < 0) return fail(PET_ERR_STATE, "no look target bone is available");
-        const float length = std::sqrt(x*x + y*y + z*z);
-        if (!(length > 0)) return fail(PET_ERR_ARG, "look target must be nonzero");
-        x /= length; y /= length; z /= length;
-        if (z < -0.999999f) ctx->look_rotation = {0,1,0,0};
-        else ctx->look_rotation = pet::unit_quat({-y, x, 0, 1+z});
+        // Double precision keeps the length finite and nonzero for the full float range.
+        const double dx = x, dy = y, dz = z;
+        const double length = std::sqrt(dx*dx + dy*dy + dz*dz);
+        if (length == 0) return fail(PET_ERR_ARG, "look target must be nonzero");
+        if (!ctx->loaded || (ctx->look_bone < 0 && ctx->neck_bone < 0 && ctx->spine_bone < 0 &&
+                            ctx->eye_left_bone < 0 && ctx->eye_right_bone < 0))
+            return fail(PET_ERR_STATE, "no look target bone is available");
+        const double nx = dx / length, ny = dy / length, nz = dz / length;
+        const double horizontal = std::hypot(nx, nz);
+        ctx->gaze_target = {horizontal > 0 ? static_cast<float>(std::atan2(nx, nz)) : 0.0f,
+                            static_cast<float>(std::atan2(ny, horizontal))};
+        if (ctx->gaze_enabled && ctx->immediate_gaze()) ctx->gaze_body = ctx->gaze_target;
         pet::update_world(*ctx);
         pet::update_skin(*ctx);
         return PET_OK;
     });
 }
+
+int pet_set_blink(pet_ctx* ctx, float weight) {
+    return guarded([&]() -> int {
+        if (!ctx || !std::isfinite(weight) || weight > 1)
+            return fail(PET_ERR_ARG, "invalid pet_set_blink argument");
+        if (!ctx->loaded) return fail(PET_ERR_STATE, "petpack is not loaded");
+        if (weight >= 0) {
+            ctx->auto_blink = false;
+            ctx->blink_weight = weight;
+        } else if (!ctx->auto_blink) {
+            ctx->auto_blink = true;
+            ctx->blink_interval = 0;
+            ctx->blink_weight = 0;
+        }
+        pet::update_world(*ctx);
+        pet::update_skin(*ctx);
+        return PET_OK;
+    });
+}
+
+int pet_set_gaze_enabled(pet_ctx* ctx, int enabled) {
+    return guarded([&]() -> int {
+        if (!ctx || (enabled != 0 && enabled != 1))
+            return fail(PET_ERR_ARG, "invalid pet_set_gaze_enabled argument");
+        if (!ctx->loaded) return fail(PET_ERR_STATE, "petpack is not loaded");
+        if (ctx->gaze_enabled == (enabled != 0)) return PET_OK;
+        ctx->gaze_enabled = enabled != 0;
+        ctx->gaze_body = ctx->gaze_enabled && ctx->immediate_gaze() ? ctx->gaze_target : pet::GazeAngles{};
+        ctx->gaze_eyes = {};
+        if (ctx->auto_blink) {
+            ctx->blink_interval = 0;
+            ctx->blink_weight = 0;
+        }
+        pet::update_world(*ctx);
+        pet::update_skin(*ctx);
+        return PET_OK;
+    });
 } // extern "C"

@@ -1,5 +1,8 @@
 #include "host_internal.h"
 
+#include <windowsx.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace pethost {
@@ -83,10 +86,35 @@ LRESULT CALLBACK pet_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_LBUTTONDOWN:
+        if (GetKeyState(VK_MENU) < 0 && win->parent_hwnd == nullptr) {
+            POINT cursor{}; RECT rc{};
+            if (GetCursorPos(&cursor) && GetWindowRect(hwnd, &rc)) {
+                win->dragging = true;
+                win->drag_start_cursor_screen = cursor;
+                win->drag_start_window_pos.x = rc.left;
+                win->drag_start_window_pos.y = rc.top;
+                SetCapture(hwnd);
+            }
+        } else {
+            win->orbiting = true;
+            win->orbit_start_cursor.x = GET_X_LPARAM(lParam);
+            win->orbit_start_cursor.y = GET_Y_LPARAM(lParam);
+            win->orbit_start_yaw = win->camera.yaw_deg;
+            win->orbit_start_pitch = win->camera.pitch_deg;
+            SetCapture(hwnd);
+        }
+        return 0;
+
+    case WM_LBUTTONDBLCLK:
+        win->camera = OrbitCamera{};
+        win->orbiting = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
+
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
         if (win->parent_hwnd == nullptr) {
-            // Non-blocking manual drag: avoids modal HTCAPTION loop so 60fps rendering never stalls.
-            POINT cursor{};
-            RECT rc{};
+            POINT cursor{}; RECT rc{};
             if (GetCursorPos(&cursor) && GetWindowRect(hwnd, &rc)) {
                 win->dragging = true;
                 win->drag_start_cursor_screen = cursor;
@@ -99,6 +127,13 @@ LRESULT CALLBACK pet_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_MOUSEMOVE:
+        if (win->orbiting) {
+            const float dx = static_cast<float>(GET_X_LPARAM(lParam) - win->orbit_start_cursor.x);
+            const float dy = static_cast<float>(GET_Y_LPARAM(lParam) - win->orbit_start_cursor.y);
+            win->camera.yaw_deg = win->orbit_start_yaw - dx * 0.45f;
+            win->camera.pitch_deg = std::max(-75.0f, std::min(75.0f, win->orbit_start_pitch + dy * 0.35f));
+            return 0;
+        }
         if (win->dragging && win->parent_hwnd == nullptr) {
             POINT cursor{};
             if (GetCursorPos(&cursor)) {
@@ -113,18 +148,23 @@ LRESULT CALLBACK pet_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         break;
 
+    case WM_MOUSEWHEEL: {
+        const float notches = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA;
+        win->camera.distance = std::max(0.6f, std::min(6.0f, win->camera.distance * std::pow(0.9f, notches)));
+        return 0;
+    }
+
     case WM_LBUTTONUP:
-        if (win->dragging) {
-            win->dragging = false;
-            if (GetCapture() == hwnd) {
-                ReleaseCapture();
-            }
-            return 0;
-        }
-        break;
+    case WM_RBUTTONUP:
+    case WM_MBUTTONUP:
+        win->dragging = false;
+        win->orbiting = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        return 0;
 
     case WM_CAPTURECHANGED:
         win->dragging = false;
+        win->orbiting = false;
         return 0;
 
     case WM_DPICHANGED: {
@@ -181,7 +221,7 @@ bool ensure_window_class(HINSTANCE hinst) {
     }
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = pet_wnd_proc;
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
@@ -211,6 +251,7 @@ bool win32_window_create(Win32PetWindow* win, const NormalizedHostDesc& desc) {
     win->click_through_enabled = (desc.flags & PET_HOST_CLICK_THROUGH_DEFAULT) != 0;
     win->should_quit = false;
     win->dragging = false;
+    win->orbiting = false;
     win->resized = false;
 
     // Query initial DPI (system DPI before HWND exists; refined immediately after create).
@@ -376,7 +417,7 @@ void win32_window_update_hit_test(Win32PetWindow* win, const AlphaMask& mask, bo
     if (!win || !win->hwnd || win->parent_hwnd != nullptr) {
         return;
     }
-    if (win->dragging) {
+    if (win->dragging || win->orbiting) {
         apply_ws_ex_transparent(win, false);
         return;
     }

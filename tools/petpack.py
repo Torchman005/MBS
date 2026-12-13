@@ -36,7 +36,6 @@ DEFAULT_MESH_MATS = {
 # Alpha-blended / cutout materials (alpha_mode=1) vs opaque (alpha_mode=0)
 ALPHA_MATS = {
     'M_actor_jsspsi_brow_01',
-    'M_actor_jsspsi_iris_01',
     'M_actor_jsspsi_hair_01',
     'M_actor_jsspsi_hairt_01',
     'M_actor_jsspsi_cloth_02',
@@ -155,12 +154,12 @@ def compute_smooth_normals(verts: np.ndarray, indices: np.ndarray) -> np.ndarray
     return nrm.astype(np.float32)
 
 
-def load_textures_and_materials(assets_dir: str, max_tex: int) -> tuple[dict[str, tuple[str, Image.Image]], dict[str, str]]:
+def load_textures_and_materials(assets_dir: str) -> tuple[dict[str, Image.Image], dict[str, str]]:
     manifest_path = os.path.join(assets_dir, 'manifest.json')
     manifest = json.load(open(manifest_path, encoding='utf-8'))
 
-    tex_by_cab: dict[tuple[str, int], tuple[str, Image.Image]] = {}
-    tex_by_name: dict[str, tuple[str, Image.Image]] = {}
+    tex_by_cab: dict[tuple[str, int], str] = {}
+    tex_by_name: dict[str, Image.Image] = {}
     mat_to_tex_name: dict[str, str] = {}
 
     # Pass 1: collect Texture2D
@@ -176,15 +175,9 @@ def load_textures_and_materials(assets_dir: str, max_tex: int) -> tuple[dict[str
                 t = o.read()
                 if not t.m_Name.endswith('_D'):
                     continue
-                img = t.image.convert('RGBA')
-                if max_tex > 0 and (img.width > max_tex or img.height > max_tex):
-                    img = img.resize(
-                        (min(img.width, max_tex), min(img.height, max_tex)),
-                        Image.Resampling.LANCZOS,
-                    )
                 key = (o.assets_file.name.lower(), o.path_id)
-                tex_by_cab[key] = (t.m_Name, img)
-                tex_by_name[t.m_Name] = (t.m_Name, img)
+                tex_by_cab[key] = t.m_Name
+                tex_by_name[t.m_Name] = t.image.convert('RGBA')
 
     # Pass 2: resolve Material -> _BaseMap
     for row in manifest:
@@ -204,7 +197,7 @@ def load_textures_and_materials(assets_dir: str, max_tex: int) -> tuple[dict[str
                     cab = ext.split('/')[-1].lower()
                     hit = tex_by_cab.get((cab, bm.m_Texture.path_id))
                     if hit:
-                        mat_to_tex_name[mat.m_Name] = hit[0]
+                        mat_to_tex_name[mat.m_Name] = hit
 
     return tex_by_name, mat_to_tex_name
 
@@ -221,7 +214,7 @@ def find_fbx_bundle(assets_dir: str) -> str:
 
 
 def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[str, Any]:
-    tex_by_name, mat_to_tex_name = load_textures_and_materials(assets_dir, max_tex)
+    tex_by_name, mat_to_tex_name = load_textures_and_materials(assets_dir)
     fbx_path = find_fbx_bundle(assets_dir)
     env = UnityPy.load(fbx_path)
 
@@ -380,20 +373,17 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
 
     # Build TEXT and MATL tables
     used_mat_names = list(dict.fromkeys(r['mat_name'] for r in mesh_records))
-    tex_list: list[tuple[str, Image.Image]] = []
-    tex_name_to_idx: dict[str, int] = {}
+    tex_name_to_idx: dict[tuple[str, int], int] = {}
     mat_list: list[tuple[int, tuple[float, float, float, float], int]] = []
     mat_name_to_idx: dict[str, int] = {}
 
     for mname in used_mat_names:
         tname = mat_to_tex_name.get(mname)
         tidx = -1
+        alpha_mode = int(mname in ALPHA_MATS)
         if tname and tname in tex_by_name:
-            if tname not in tex_name_to_idx:
-                tex_name_to_idx[tname] = len(tex_list)
-                tex_list.append(tex_by_name[tname])
-            tidx = tex_name_to_idx[tname]
-        alpha_mode = 1 if mname in ALPHA_MATS else 0
+            key = (tname, alpha_mode)
+            tidx = tex_name_to_idx.setdefault(key, len(tex_name_to_idx))
         mat_name_to_idx[mname] = len(mat_list)
         mat_list.append((tidx, (1.0, 1.0, 1.0, 1.0), alpha_mode))
 
@@ -549,8 +539,17 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
             anim_buf += ch
 
     # Build TEXT chunk
-    text_buf = bytearray(struct.pack('<I', len(tex_list)))
-    for _tname, img in tex_list:
+    text_buf = bytearray(struct.pack('<I', len(tex_name_to_idx)))
+    for tname, alpha_mode in tex_name_to_idx:
+        img = tex_by_name[tname]
+        if alpha_mode == 0:
+            # The source alpha is a shader mask. Discard it before Pillow's
+            # premultiplied resize without changing any blended use of this map.
+            img = img.copy()
+            img.putalpha(255)
+        if max_tex > 0 and max(img.size) > max_tex:
+            size = (min(img.width, max_tex), min(img.height, max_tex))
+            img = img.resize(size, Image.Resampling.LANCZOS)
         rgba = img.tobytes('raw', 'RGBA')
         text_buf += struct.pack('<III', img.width, img.height, 0) + rgba
 
@@ -588,7 +587,7 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
         'verts': total_verts,
         'tris': total_tris,
         'bones': len(bone_names),
-        'textures': len(tex_list),
+        'textures': len(tex_name_to_idx),
         'materials': len(mat_list),
         'clips': [c[0] for c in clips_data],
         'height_m': round(height_m, 3),

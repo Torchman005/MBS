@@ -1,6 +1,7 @@
 #include "host_internal.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -169,7 +170,7 @@ PET_API int pet_host_tick(pet_host* host) {
         if (host->renderer && host->ctx) {
             float view[16];
             float proj[16];
-            pethost::build_default_camera(host->surface.width, host->surface.height, view, proj);
+            pethost::build_orbit_camera(host->surface.width, host->surface.height, host->window.camera, view, proj);
             petd3d::renderer_draw(host->renderer, host->ctx,
                                   host->surface.rtv, host->surface.dsv,
                                   host->surface.width, host->surface.height,
@@ -178,7 +179,7 @@ PET_API int pet_host_tick(pet_host* host) {
 
         bool want_readback = host->window.click_through_enabled &&
                              !host->window.dragging &&
-                             pethost::win32_window_cursor_inside(&host->window);
+                             !host->window.orbiting &&
         bool mask_updated = pethost::dcomp_surface_update_hit_mask(&host->surface, elapsed_since_start, want_readback);
         pethost::win32_window_update_hit_test(&host->window, host->surface.hit_mask, mask_updated);
 
@@ -275,4 +276,32 @@ PET_API double pet_host_last_frame_ms(const pet_host* host) {
     return host->last_frame_ms;
 }
 
+PET_API int pet_host_set_camera(pet_host* host, float yaw_deg, float pitch_deg, float distance, float target_y) {
+    if (!host || !std::isfinite(yaw_deg) || !std::isfinite(pitch_deg) ||
+        !std::isfinite(distance) || !std::isfinite(target_y)) return PET_ERR_ARG;
+    try {
+        host->window.camera.yaw_deg = std::remainder(yaw_deg, 360.0f);
+        host->window.camera.pitch_deg = std::max(-75.0f, std::min(75.0f, pitch_deg));
+        host->window.camera.distance = std::max(0.6f, std::min(6.0f, distance));
+        host->window.camera.target_y = std::max(0.2f, std::min(1.8f, target_y));
+        return PET_OK;
+    } catch (...) { return PET_ERR_STATE; }
+}
+
+PET_API int pet_host_get_camera(const pet_host* host, float* yaw_deg_out, float* pitch_deg_out,
+                                float* distance_out, float* target_y_out) {
+    if (!host || !yaw_deg_out || !pitch_deg_out || !distance_out || !target_y_out) return PET_ERR_ARG;
+    try {
+        *yaw_deg_out = host->window.camera.yaw_deg;
+        *pitch_deg_out = host->window.camera.pitch_deg;
+        *distance_out = host->window.camera.distance;
+        *target_y_out = host->window.camera.target_y;
+        return PET_OK;
+    } catch (...) { return PET_ERR_STATE; }
+}
+
+PET_API int pet_host_reset_camera(pet_host* host) {
+    if (!host) return PET_ERR_ARG;
+    try { host->window.camera = pethost::OrbitCamera{}; return PET_OK; }
+    catch (...) { return PET_ERR_STATE; }
 } // extern "C"

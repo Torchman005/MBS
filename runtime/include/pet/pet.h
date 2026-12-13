@@ -71,6 +71,10 @@ PET_API const float* pet_bone_matrices(const pet_ctx*, int* count_out);
 
 /* 面部/视线朝向:单位向量,宿主拖拽时用 */
 PET_API int pet_set_look_target(pet_ctx*, float x, float y, float z);
+/* 眨眼控制: weight in [0,1] 为手动闭眼程度; weight < 0 恢复自动自然眨眼 */
+PET_API int pet_set_blink(pet_ctx*, float weight);
+/* 视线与自动眨眼总开关: enabled=1 开启(默认), 0 关闭 */
+PET_API int pet_set_gaze_enabled(pet_ctx*, int enabled);
 
 /* host ---------------------------------------------------------------- */
 typedef struct pet_host_desc {
@@ -101,6 +105,10 @@ PET_API void pet_host_set_position(pet_host*, int32_t x, int32_t y);
 PET_API void pet_host_set_click_through(pet_host*, int enabled);
 PET_API void* pet_host_native_window(pet_host*); /* HWND,给宿主挂菜单/托盘 */
 PET_API double pet_host_last_frame_ms(const pet_host*);
+/* 轨道相机控制(鼠标左键拖拽旋转视角、滚轮缩放、双击复位,右键拖拽移动窗口) */
+PET_API int pet_host_set_camera(pet_host*, float yaw_deg, float pitch_deg, float distance, float target_y);
+PET_API int pet_host_get_camera(const pet_host*, float* yaw_deg_out, float* pitch_deg_out, float* distance_out, float* target_y_out);
+PET_API int pet_host_reset_camera(pet_host*);
 
 #ifdef __cplusplus
 }

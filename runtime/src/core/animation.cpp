@@ -52,6 +52,56 @@ void evaluate(const pet_ctx& ctx, Track& track, double delta, std::vector<Pose>&
     }
 }
 
+float smoothstep(float u) {
+    return u*u*(3 - 2*u);
+}
+
+void follow(GazeAngles& current, GazeAngles target, double rate, double dt) {
+    const float alpha = static_cast<float>(-std::expm1(-rate * dt));
+    current.yaw += (target.yaw - current.yaw) * alpha;
+    current.pitch += (target.pitch - current.pitch) * alpha;
+}
+
+constexpr double blink_duration = 0.16, blink_close_time = 0.065;
+constexpr double blink_min_interval = 2.8, blink_max_interval = 5.5;
+
+double next_blink_interval(pet_ctx& ctx) {
+    ctx.blink_rng = ctx.blink_rng * 1664525u + 1013904223u;
+    return blink_min_interval + (blink_max_interval - blink_min_interval) *
+           (ctx.blink_rng / 4294967295.0);
+}
+
+void update_gaze(pet_ctx& ctx, double dt) {
+    if (!ctx.gaze_enabled || dt == 0) return;
+    if (!ctx.immediate_gaze()) {
+        follow(ctx.gaze_body, ctx.gaze_target, 5.5, dt);
+        follow(ctx.gaze_eyes, ctx.gaze_target, 12, dt);
+    }
+    if (!ctx.auto_blink || ctx.upper_eyelid_bones.empty()) return;
+    // A long pause discards missed blinks rather than walking an unbounded timeline.
+    if (dt > blink_max_interval) {
+        ctx.blink_interval = 0;
+        ctx.blink_weight = 0;
+        return;
+    }
+    if (ctx.blink_interval == 0) {
+        ctx.blink_time = blink_duration; // start open, and wait a full interval
+        ctx.blink_interval = blink_duration + next_blink_interval(ctx);
+    }
+    ctx.blink_time += dt;
+    while (ctx.blink_time >= ctx.blink_interval) {
+        ctx.blink_time -= ctx.blink_interval;
+        ctx.blink_interval = next_blink_interval(ctx);
+    }
+    const double t = ctx.blink_time;
+    if (t >= blink_duration) ctx.blink_weight = 0;
+    else {
+        const double u = t < blink_close_time ? t / blink_close_time :
+                         (blink_duration - t) / (blink_duration - blink_close_time);
+        ctx.blink_weight = smoothstep(static_cast<float>(u));
+    }
+}
+
 } // namespace
 
 void animate(pet_ctx& ctx, double dt) {
@@ -65,15 +115,17 @@ void animate(pet_ctx& ctx, double dt) {
         } else {
             evaluate(ctx, ctx.outgoing, delta, ctx.outgoing_pose);
             const float u = static_cast<float>(ctx.fade_time / ctx.fade_duration);
+            const float alpha = smoothstep(u);
             for (size_t i = 0; i < ctx.pose.size(); ++i) {
                 const Pose& a = ctx.outgoing_pose[i];
                 Pose& b = ctx.pose[i];
-                b.t = a.t * (1-u) + b.t * u;
-                b.s = a.s * (1-u) + b.s * u;
-                b.r = slerp(a.r, b.r, u);
+                b.t = a.t * (1-alpha) + b.t * alpha;
+                b.s = a.s * (1-alpha) + b.s * alpha;
+                b.r = slerp(a.r, b.r, alpha);
             }
         }
     }
+    update_gaze(ctx, dt);
     update_world(ctx);
     update_skin(ctx);
 }

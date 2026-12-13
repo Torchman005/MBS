@@ -9,6 +9,8 @@ Control from another process / AI agent:
     curl http://127.0.0.1:18765/status
     curl -X POST http://127.0.0.1:18765/play -d '{"clip":"wave","fade":0.25,"loop":false}'
     curl -X POST http://127.0.0.1:18765/look -d '{"x":0.4,"y":0.1,"z":1.0}'
+    curl -X POST http://127.0.0.1:18765/camera -d '{"yaw_deg":25,"distance":2.5}'
+    curl -X POST http://127.0.0.1:18765/blink -d '{"weight":-1}'
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import os
 import queue
 import sys
@@ -41,6 +44,38 @@ PET_HOST_TOPMOST = 1 << 0
 PET_HOST_CLICK_THROUGH_DEFAULT = 1 << 1
 PET_HOST_NO_TASKBAR = 1 << 2
 PET_HOST_VSYNC = 1 << 3
+
+# HTTP POST route -> action name executed on the main render thread.
+_POST_ROUTES = {
+    "/play": "play",
+    "/speed": "speed",
+    "/look": "look",
+    "/position": "position",
+    "/resize": "resize",
+    "/click_through": "click_through",
+    "/camera": "camera_set",
+    "/camera/reset": "camera_reset",
+    "/blink": "blink",
+    "/gaze": "gaze",
+    "/quit": "quit",
+}
+
+
+def _as_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite")
+    return out
+
+
+def _as_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ValueError(f"{name} must be a boolean")
 
 
 class PetError(RuntimeError):
@@ -146,6 +181,10 @@ class PetLibrary:
             ctypes.c_float,
         ]
         dll.pet_set_look_target.restype = ctypes.c_int
+        dll.pet_set_blink.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        dll.pet_set_blink.restype = ctypes.c_int
+        dll.pet_set_gaze_enabled.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        dll.pet_set_gaze_enabled.restype = ctypes.c_int
 
         dll.pet_host_create.argtypes = [
             ctypes.c_void_p,
@@ -176,6 +215,24 @@ class PetLibrary:
         dll.pet_host_native_window.restype = ctypes.c_void_p
         dll.pet_host_last_frame_ms.argtypes = [ctypes.c_void_p]
         dll.pet_host_last_frame_ms.restype = ctypes.c_double
+        dll.pet_host_set_camera.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+        ]
+        dll.pet_host_set_camera.restype = ctypes.c_int
+        dll.pet_host_get_camera.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        dll.pet_host_get_camera.restype = ctypes.c_int
+        dll.pet_host_reset_camera.argtypes = [ctypes.c_void_p]
+        dll.pet_host_reset_camera.restype = ctypes.c_int
 
         abi = self.abi_version()
         if abi != PET_ABI_VERSION:
@@ -209,6 +266,8 @@ class PetContext:
         self.current_clip: str | None = None
         self.speed: float = 1.0
         self.look_target: tuple[float, float, float] = (0.0, 0.0, 1.0)
+        self.blink_weight: float = -1.0  # < 0: automatic natural blinking
+        self.gaze_enabled: bool = True
 
     def close(self) -> None:
         if self.handle:
@@ -283,6 +342,20 @@ class PetContext:
         )
         self.look_target = (float(x), float(y), float(z))
 
+    def set_blink(self, weight: float) -> None:
+        """weight < 0 restores automatic blinking; 0..1 is manual eyelid closure."""
+        w = _as_float(weight, "weight")
+        if w > 1.0:
+            raise ValueError("blink weight must be < 0 (auto) or within [0, 1]")
+        self.lib.check(self.lib._dll.pet_set_blink(self.handle, w))
+        self.blink_weight = w
+
+    def set_gaze_enabled(self, enabled: bool) -> None:
+        self.lib.check(
+            self.lib._dll.pet_set_gaze_enabled(self.handle, 1 if enabled else 0)
+        )
+        self.gaze_enabled = bool(enabled)
+
 
 class PetHost:
     def __init__(
@@ -356,6 +429,47 @@ class PetHost:
     @property
     def last_frame_ms(self) -> float:
         return float(self.lib._dll.pet_host_last_frame_ms(self.handle))
+
+    def set_camera(
+        self,
+        yaw_deg: float,
+        pitch_deg: float,
+        distance: float,
+        target_y: float,
+    ) -> None:
+        self.lib.check(
+            self.lib._dll.pet_host_set_camera(
+                self.handle,
+                float(yaw_deg),
+                float(pitch_deg),
+                float(distance),
+                float(target_y),
+            )
+        )
+
+    def get_camera(self) -> dict[str, float]:
+        yaw = ctypes.c_float(0.0)
+        pitch = ctypes.c_float(0.0)
+        distance = ctypes.c_float(0.0)
+        target_y = ctypes.c_float(0.0)
+        self.lib.check(
+            self.lib._dll.pet_host_get_camera(
+                self.handle,
+                ctypes.byref(yaw),
+                ctypes.byref(pitch),
+                ctypes.byref(distance),
+                ctypes.byref(target_y),
+            )
+        )
+        return {
+            "yaw_deg": float(yaw.value),
+            "pitch_deg": float(pitch.value),
+            "distance": float(distance.value),
+            "target_y": float(target_y.value),
+        }
+
+    def reset_camera(self) -> None:
+        self.lib.check(self.lib._dll.pet_host_reset_camera(self.handle))
 
 
 class _Command:
@@ -432,6 +546,9 @@ class PetControlServer:
                 if path in ("/status", "/clips"):
                     self._dispatch(path.lstrip("/"), {})
                     return
+                if path == "/camera":
+                    self._dispatch("camera_get", {})
+                    return
                 self._send_json(404, {"ok": False, "error": f"unknown route {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
@@ -445,16 +562,8 @@ class PetControlServer:
                 except Exception as exc:  # noqa: BLE001
                     self._send_json(400, {"ok": False, "error": f"invalid JSON: {exc}"})
                     return
-                if path in (
-                    "/play",
-                    "/speed",
-                    "/look",
-                    "/position",
-                    "/resize",
-                    "/click_through",
-                    "/quit",
-                ):
-                    self._dispatch(path.lstrip("/"), payload)
+                if path in _POST_ROUTES:
+                    self._dispatch(_POST_ROUTES[path], payload)
                     return
                 self._send_json(404, {"ok": False, "error": f"unknown route {path}"})
 
@@ -502,6 +611,9 @@ class PetControlServer:
                 "speed": self.ctx.speed,
                 "look_target": list(self.ctx.look_target),
                 "click_through": self.host.click_through,
+                "camera": self.host.get_camera(),
+                "blink": self.ctx.blink_weight,
+                "gaze_enabled": self.ctx.gaze_enabled,
                 "last_frame_ms": round(lfm, 3),
                 "fps": round(1000.0 / lfm, 1) if lfm > 0.0 else 0.0,
             }
@@ -532,6 +644,27 @@ class PetControlServer:
         if action == "click_through":
             enabled = bool(p["enabled"])
             self.host.set_click_through(enabled)
+            return {"ok": True, "enabled": enabled}
+        if action == "camera_get":
+            return {"ok": True, **self.host.get_camera()}
+        if action == "camera_set":
+            cur = self.host.get_camera()
+            yaw = _as_float(p.get("yaw_deg", cur["yaw_deg"]), "yaw_deg")
+            pitch = _as_float(p.get("pitch_deg", cur["pitch_deg"]), "pitch_deg")
+            distance = _as_float(p.get("distance", cur["distance"]), "distance")
+            target_y = _as_float(p.get("target_y", cur["target_y"]), "target_y")
+            self.host.set_camera(yaw, pitch, distance, target_y)
+            return {"ok": True, **self.host.get_camera()}
+        if action == "camera_reset":
+            self.host.reset_camera()
+            return {"ok": True, **self.host.get_camera()}
+        if action == "blink":
+            weight = _as_float(p["weight"], "weight")
+            self.ctx.set_blink(weight)
+            return {"ok": True, "weight": self.ctx.blink_weight}
+        if action == "gaze":
+            enabled = _as_bool(p["enabled"], "enabled")
+            self.ctx.set_gaze_enabled(enabled)
             return {"ok": True, "enabled": enabled}
         if action == "quit":
             self.stop_requested = True
@@ -600,6 +733,36 @@ class PetClient:
 
     def set_click_through(self, enabled: bool) -> dict[str, Any]:
         return self._req("POST", "/click_through", {"enabled": enabled})
+
+    def get_camera(self) -> dict[str, Any]:
+        return self._req("GET", "/camera")
+
+    def set_camera(
+        self,
+        yaw_deg: float | None = None,
+        pitch_deg: float | None = None,
+        distance: float | None = None,
+        target_y: float | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, float] = {}
+        for key, value in (
+            ("yaw_deg", yaw_deg),
+            ("pitch_deg", pitch_deg),
+            ("distance", distance),
+            ("target_y", target_y),
+        ):
+            if value is not None:
+                body[key] = float(value)
+        return self._req("POST", "/camera", body)
+
+    def reset_camera(self) -> dict[str, Any]:
+        return self._req("POST", "/camera/reset", {})
+
+    def blink(self, weight: float) -> dict[str, Any]:
+        return self._req("POST", "/blink", {"weight": float(weight)})
+
+    def set_gaze_enabled(self, enabled: bool) -> dict[str, Any]:
+        return self._req("POST", "/gaze", {"enabled": bool(enabled)})
 
     def quit(self) -> dict[str, Any]:
         return self._req("POST", "/quit", {})

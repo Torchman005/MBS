@@ -50,6 +50,10 @@ struct Track {
     bool loop = false;
 };
 
+struct GazeAngles {
+    float yaw = 0, pitch = 0; // radians, positive to the right and up
+};
+
 // Internal failures are caught and translated by pet_load.
 struct LoadError {
     PetStatus status;
@@ -99,6 +103,18 @@ struct pet_ctx {
     double fade_time = 0, fade_duration = 0;
     float speed = 1;
     int look_bone = -1;
-    pet::Vec4 look_rotation{0, 0, 0, 1};
+    int neck_bone = -1, spine_bone = -1;
+    int eye_left_bone = -1, eye_right_bone = -1;
+    uint8_t eye_left_ancestors = 0, eye_right_ancestors = 0;
+    std::vector<uint32_t> upper_eyelid_bones;
+    pet::GazeAngles gaze_target, gaze_body, gaze_eyes;
+    bool gaze_enabled = true, auto_blink = true;
+    float blink_weight = 0;
+    uint32_t blink_rng = 0x4d425331u;
+    double blink_time = 0, blink_interval = 0;
+
+    bool immediate_gaze() const {
+        return look_bone >= 0 && neck_bone < 0 && eye_left_bone < 0 && eye_right_bone < 0;
+    }
     bool loaded = false;
 };

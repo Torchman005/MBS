@@ -192,4 +192,32 @@ void build_default_camera(UINT w, UINT h, float view[16], float proj[16]) {
     proj[14] = (z_near * z_far) / (z_near - z_far);
 }
 
+void build_orbit_camera(UINT w, UINT h, const OrbitCamera& cam, float view[16], float proj[16]) {
+    constexpr float kPi = 3.14159265358979323846f;
+    const float yaw = std::atan2(std::sin(cam.yaw_deg * (kPi / 180.0f)), std::cos(cam.yaw_deg * (kPi / 180.0f)));
+    const float pitch = std::max(-75.0f, std::min(75.0f, cam.pitch_deg)) * (kPi / 180.0f);
+    const float distance = std::max(0.6f, std::min(6.0f, cam.distance));
+    const float target_y = std::max(0.2f, std::min(1.8f, cam.target_y));
+    const float horizontal = distance * std::cos(pitch);
+    const float eye[3] = {horizontal * std::sin(yaw), target_y + distance * std::sin(pitch), horizontal * std::cos(yaw)};
+    const float target[3] = {0.0f, target_y, 0.0f};
+    const float up[3] = {0.0f, 1.0f, 0.0f};
+    float f[3] = {target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]};
+    vec3_normalize(f);
+    float s[3]; vec3_cross(f, up, s); vec3_normalize(s);
+    float u[3]; vec3_cross(s, f, u);
+    std::memset(view, 0, sizeof(float) * 16);
+    view[0] = s[0]; view[1] = u[0]; view[2] = -f[0];
+    view[4] = s[1]; view[5] = u[1]; view[6] = -f[1];
+    view[8] = s[2]; view[9] = u[2]; view[10] = -f[2];
+    view[12] = -vec3_dot(s, eye); view[13] = -vec3_dot(u, eye);
+    view[14] = vec3_dot(f, eye); view[15] = 1.0f;
+    const float aspect = (h > 0) ? static_cast<float>(w) / static_cast<float>(h) : (500.0f / 700.0f);
+    const float fov_y = 40.0f * (kPi / 180.0f), z_near = 0.1f, z_far = 100.0f;
+    const float y_scale = 1.0f / std::tan(fov_y * 0.5f);
+    std::memset(proj, 0, sizeof(float) * 16);
+    proj[0] = y_scale / aspect; proj[5] = y_scale;
+    proj[10] = z_far / (z_near - z_far); proj[11] = -1.0f;
+    proj[14] = (z_near * z_far) / (z_near - z_far);
+}
 } // namespace pethost

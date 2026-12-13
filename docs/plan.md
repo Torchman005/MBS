@@ -102,6 +102,43 @@ DPI 感知(PER_MONITOR_AWARE_V2);帧率 60;失焦不暂停;`ESC` 退出。
 ## 5. 集成顺序
 
 1. 主 Agent:`pet.h`、`build.bat`、`work/fixture.petpack`、`docs/plan.md`(本文件)。
+
+## 6. Phase 2：视角交互、眼珠/视线/眨眼、真实终末地 ACL 动作与 AI 驱动
+
+### 6.1 问题根因（已实测定位）
+1. **无眼珠**：`T_actor_jsspsi_iris_01_D`（512×512）整张贴图 alpha 通道全为 0（游戏着色器将 alpha 用作遮罩而非透明度），且 `M_actor_jsspsi_iris_01` 被误放入 `ALPHA_MATS`，导致 `pipeline.cpp` 的 `if (c.a < 0.05) discard;` 丢弃全部眼珠像素。
+2. **无鼠标旋转视角**：`win32_pet_window.cpp` 左键拖拽直接移动窗口，相机写死在 `hit_test.cpp::build_default_camera`。
+3. **动作僵硬**：当前 5 组动作是程序合成；终末地原版 `AnimationClip` 的 `m_AclCompressedBuffer.TransformBufferData` 是标准 ACL v2.1.0（magic `0xac11ac11`, `version=10`, `track_type=12/qvvf`），458 条轨道与 `sk_actor_jsspsi_01.fbx` Avatar 骨骼前 458 个非网格节点（`0..457`）一一对应。
+4. **无自然视线与眨眼**：`skeleton.cpp` 仅瞬时旋转 `Bip001_Head`，未驱动 `eyeLfJoint`/`eyeRtJoint`、`Bip001_Neck`、`Bip001_Spine2` 及眼睑骨骼 `eyeLf01..05Joint`/`eyeRt01..05Joint`。
+
+### 6.2 公开 C ABI 增量（`runtime/include/pet/pet.h`，兼容 ABI v1）
+- Core：`pet_set_blink(pet_ctx*, float weight)`（`<0` 自动眨眼，`[0,1]` 手动闭眼）、`pet_set_gaze_enabled(pet_ctx*, int enabled)`。
+- Host：`pet_host_set_camera(pet_host*, float yaw_deg, float pitch_deg, float distance, float target_y)`、`pet_host_get_camera(...)`、`pet_host_reset_camera(pet_host*)`。
+
+### 6.3 并行分块与文件归属（禁止跨块修改）
+- **T1（GPT 6.3-astra）— 眼珠修复 + 离线 ACL v2.1.0 解码器 + 真实动作导出**
+  - 允许修改：`tools/native/acl_decode.cpp`（新建）、`tools/petpack.py`（可产出 `work/acl_decode.exe` 与 `work/jsspsi.petpack`）。
+  - 要求：
+    1. `M_actor_jsspsi_iris_01` 移出 `ALPHA_MATS`；所有 `alpha_mode==0` 材质贴图导出 `TEXT` 时强制 alpha=255。
+    2. 用 `work/ref/acl/includes` + `work/ref/acl/external/rtm/includes` 编写最小离线 CLI `tools/native/acl_decode.cpp` 并用 MSVC 编译为 `work/acl_decode.exe`，解码 ACL v2.1.0 `qvvf` 压缩轨道。
+    3. `tools/petpack.py` 从 VFS 解码真实终末地动作并烘焙进 `work/jsspsi.petpack`：`idle`（`lobby_idle_loop`）、`ui_idle`（`ui_char_idle_loop`）、`show`（`lobby_show_01`）、`nod`（`dialog_virtual_single_idle_nod`）、`shake`（`dialog_virtual_single_idle_shakehead`）、`think`（`dialog_virtual_single_idle_think`）、`wave`（`dialog_virtual_single_idle_wave`）、`happy`（`facial_happy`），将 Unity 局部 TRS 准确转换到 Y-up 运行时坐标系（与 `bone_local_rest` 一致，禁止骨架炸裂或倒置）。
+- **T2（GPT 6.2-sol）— 协调眼球视线 + 自动/手动眨眼 + 平滑动画混合**
+  - 允许修改：`runtime/src/core/core_internal.h`、`runtime/src/core/skeleton.cpp`、`runtime/src/core/animation.cpp`、`runtime/src/core/state.cpp`。
+  - 要求：
+    1. `prepare_skeleton` 自动识别 `Head`/`Neck`/`Spine2`/`eyeLfJoint`/`eyeRtJoint` 及上眼睑 `eyeLf01..05Joint`/`eyeRt01..05Joint`。
+    2. `pet_set_look_target` + `animate` 实现指数阻尼平滑追随，并将偏转角协调分配到眼球（快速 ±22°/±15°）、头部（±35°/±22°）、颈部（±18°/±12°）与轻微胸椎随动；兼容 `fixture.petpack`（仅 2 根骨骼）。
+    3. 实现自然自动眨眼（2.8~5.5s 间隔，0.16s 平滑闭合/睁开）及 `pet_set_blink`、`pet_set_gaze_enabled`。
+    4. `animation.cpp` 交叉淡入改用 smoothstep `u*u*(3-2*u)`。
+- **T3（GPT 6.2-sol）— 鼠标拖拽轨道相机 + 滚轮缩放 + 右键移窗 + C ABI**
+  - 允许修改：`host/src/host_internal.h`、`host/src/hit_test.cpp`、`host/src/win32_pet_window.cpp`、`runtime/src/host/pet_host_api.cpp`。
+  - 要求：
+    1. `hit_test.cpp` 新增 `build_orbit_camera(w, h, yaw_deg, pitch_deg, distance, target_y, view, proj)`，保留 `build_default_camera` 兼容 `host_test`。
+    2. `win32_pet_window.cpp`：左键在不透明像素上拖拽旋转轨道视角（`yaw_deg`/`pitch_deg`），右键或 Alt+左键/中键拖拽移动桌面窗口，滚轮缩放 `distance`（`[0.6, 6.0]`），左键双击复位视角；拖拽/旋转期间暂停 hit-mask readback。
+    3. `pet_host_api.cpp` 实现 `pet_host_set_camera`/`pet_host_get_camera`/`pet_host_reset_camera` 并在每帧渲染使用轨道相机。
+- **T4（DeepSeek V4.1-flash）— Python SDK 与 HTTP AI 控制扩展**
+  - 允许修改：`sdk/python/pet_sdk.py`、`tests/python_sdk_test.py`。
+  - 要求：绑定 `pet_set_blink`、`pet_set_gaze_enabled`、`pet_host_set_camera`、`pet_host_get_camera`、`pet_host_reset_camera`；HTTP 新增 `GET/POST /camera`、`POST /camera/reset`、`POST /blink`、`POST /gaze`，并在 `status` 中返回 `camera` 与 `blink`/`gaze_enabled` 状态；更新 `PetClient` 与 `tests/python_sdk_test.py`。
+- **主 Agent**：收活检查 `git status`、编译 `build.bat` + `CMake`、运行 C++/Python 测试、离屏渲染眼珠与动画帧视觉验证、提交并推送。
 2. B1/B2 并行;B3 依赖 B2 的头文件签名(已在上面钉死),可并行;全部并行,各建各的文件。
 3. 主 Agent 收活:先 `build.bat all` 过编译,再跑 `tests/run_all.bat`,再起 sample 看窗口。
 4. 合并后统一跑一遍,把失败原样退回给对应模型修;修不动就换更强的模型重做那一块。

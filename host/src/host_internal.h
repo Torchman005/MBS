@@ -74,6 +74,14 @@ void downsample_rgba_to_alpha_mask(const uint8_t* rgba_src, uint32_t src_w, uint
                                    uint32_t src_row_pitch, uint32_t dst_w, uint32_t dst_h,
                                    AlphaMask* out_mask);
 void build_default_camera(UINT w, UINT h, float view[16], float proj[16]);
+struct OrbitCamera {
+    float yaw_deg = 0.0f;
+    float pitch_deg = 2.4f;
+    float distance = 2.4f;
+    float target_y = 0.90f;
+};
+void build_orbit_camera(UINT w, UINT h, const OrbitCamera& cam, float view[16], float proj[16]);
+
 
 // Win32 transparent borderless window
 struct Win32PetWindow {
@@ -92,6 +100,11 @@ struct Win32PetWindow {
     bool  click_through_enabled = true;
     bool  current_ws_ex_transparent = false;
     bool  dragging = false;
+    bool  orbiting = false;
+    POINT orbit_start_cursor = {0, 0};
+    float orbit_start_yaw = 0.0f;
+    float orbit_start_pitch = 2.4f;
+    OrbitCamera camera;
     POINT drag_start_cursor_screen = {0, 0};
     POINT drag_start_window_pos = {0, 0};
     POINT last_polled_cursor = {-999999, -999999};
