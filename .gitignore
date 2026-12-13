@@ -1,0 +1,50 @@
+# ---- 第三方游戏资产:绝不入库(体积 + 版权 + 违反 ToS 风险)----
+/assets/
+/extracted/
+/raw/
+*.chk
+*.blc
+*.bundle
+*.assets
+*.resS
+*.ress
+*.unity3d
+
+# ---- 本地路径与凭据 ----
+/local/
+/config.local.*
+*.key
+*.pem
+*.pfx
+.env
+secrets.*
+
+# ---- 构建产物 ----
+/build/
+/out/
+/bin/
+/obj/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.res
+*.log
+
+# ---- Python / 工具缓存 ----
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# ---- 编辑器 ----
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
