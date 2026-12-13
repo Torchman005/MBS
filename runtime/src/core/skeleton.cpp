@@ -53,13 +53,21 @@ void prepare_skeleton(pet_ctx& ctx) {
 void update_world(pet_ctx& ctx) {
     for (auto i : ctx.order) {
         const auto parent = ctx.bones[i].parent;
-        Mat4 local = compose(ctx.pose[i]);
+        const Mat4 local = compose(ctx.pose[i]);
+        Mat4 w = parent < 0 ? local : ctx.world[parent] * local;
         if (static_cast<int>(i) == ctx.look_bone) {
             Pose turn;
             turn.r = ctx.look_rotation;
-            local = local * compose(turn);
+            const Mat4 r_world = compose(turn);
+            Mat4 w_rot = w;
+            w_rot.m[12] = w_rot.m[13] = w_rot.m[14] = 0.0f;
+            Mat4 turned = r_world * w_rot;
+            turned.m[12] = w.m[12];
+            turned.m[13] = w.m[13];
+            turned.m[14] = w.m[14];
+            w = turned;
         }
-        ctx.world[i] = parent < 0 ? local : ctx.world[parent] * local;
+        ctx.world[i] = w;
     }
 }
 

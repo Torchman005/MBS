@@ -32,6 +32,12 @@ int main() {
     matrices = pet_bone_matrices(ctx, &count);
     assert(matrices && count == 2);
     for (int i = 0; i < 32; ++i) assert(std::isfinite(matrices[i]));
+    // Verify look target rotates head bone without NaN/Inf.
+    assert(pet_set_look_target(ctx, 0.5f, 0.1f, 1.0f) == PET_OK);
+    matrices = pet_bone_matrices(ctx, &count);
+    assert(matrices && count == 2);
+    for (int i = 0; i < 32; ++i) assert(std::isfinite(matrices[i]));
+    assert(pet_set_look_target(ctx, 0.0f, 0.0f, 0.0f) == PET_ERR_ARG);
     assert(pet_load(nullptr, "work/fixture.petpack") < 0);
     assert(pet_load(ctx, nullptr) < 0);
     assert(pet_play(ctx, "missing", 0, 1) < 0);

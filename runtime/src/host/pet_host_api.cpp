@@ -92,6 +92,10 @@ PET_API pet_host* pet_host_create(pet_ctx* ctx, const pet_host_desc* desc) {
             }
         }
 
+        // Start frame/autoclose timing after window, DComp, and GPU upload complete.
+        QueryPerformanceCounter(&host->qpc_start);
+        host->qpc_last_frame = host->qpc_start;
+
         return host;
     } catch (...) {
         return nullptr;

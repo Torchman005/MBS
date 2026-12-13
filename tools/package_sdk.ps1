@@ -21,7 +21,8 @@ $destDirs = @(
   (Join-Path $OutDir "include\pet"),
   (Join-Path $OutDir "lib"),
   (Join-Path $OutDir "bin"),
-  (Join-Path $OutDir "docs")
+  (Join-Path $OutDir "docs"),
+  (Join-Path $OutDir "python")
 )
 foreach ($d in $destDirs) {
   if (-not (Test-Path -LiteralPath $d)) {
@@ -33,9 +34,9 @@ $items = @(
   @{ src = "runtime\include\pet\pet.h"; dst = "include\pet\pet.h" },
   @{ src = "build\pet.lib";             dst = "lib\pet.lib" },
   @{ src = "build\pet.dll";             dst = "bin\pet.dll" },
-  @{ src = "sdk\pet_embed.md";          dst = "docs\pet_embed.md" }
+  @{ src = "sdk\pet_embed.md";          dst = "docs\pet_embed.md" },
+  @{ src = "sdk\python\pet_sdk.py";     dst = "python\pet_sdk.py" }
 )
-
 $copied = 0
 $skipped = 0
 foreach ($it in $items) {

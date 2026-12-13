@@ -442,62 +442,105 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
         col_major = np.asfortranarray(inv_b, dtype='<f4').ravel(order='F')
         skel_buf += struct.pack('<Ii', off, parent) + col_major.tobytes()
 
-    # Build procedural ANIM clips ('idle' breathing + gentle sway, 'nod' greeting)
+    # Build procedural ANIM clips using world-space delta rotations mapped into each bone's local frame.
+    # Note: Endfield AnimationClip bundles use ACL v2.1+ (magic 0xac11ac11) compressed buffers;
+    # until a native ACL decoder is linked, we synthesize expressive desktop-pet clips directly
+    # on the real 382-bone skeleton.
     name_to_bi = {nm: i for i, nm in enumerate(bone_names)}
 
-    def make_rot_channel(bi: int, times: list[float], delta_quats: list[np.ndarray]) -> bytes:
-        # Compose rest local rotation with delta rotation
-        # Extract rest rotation from bone_local_rest[bi]
-        R0 = bone_local_rest[bi][:3, :3]
-        # Orthonormalize R0 (remove scale)
-        sx = np.linalg.norm(R0[:, 0])
-        sy = np.linalg.norm(R0[:, 1])
-        sz = np.linalg.norm(R0[:, 2])
-        Rn = np.column_stack([
-            R0[:, 0] / max(sx, 1e-8),
-            R0[:, 1] / max(sy, 1e-8),
-            R0[:, 2] / max(sz, 1e-8),
+    def _orthonormal_rot(M: np.ndarray) -> np.ndarray:
+        R = M[:3, :3]
+        return np.column_stack([
+            R[:, 0] / max(float(np.linalg.norm(R[:, 0])), 1e-8),
+            R[:, 1] / max(float(np.linalg.norm(R[:, 1])), 1e-8),
+            R[:, 2] / max(float(np.linalg.norm(R[:, 2])), 1e-8),
         ])
-        q0 = mat3_to_quat(Rn)
+
+    def _axis_angle_mat3(axis: tuple[float, float, float], deg: float) -> np.ndarray:
+        ax = np.asarray(axis, dtype=np.float64)
+        n = float(np.linalg.norm(ax))
+        if n < 1e-12 or abs(deg) < 1e-9:
+            return np.eye(3, dtype=np.float64)
+        ux, uy, uz = ax / n
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        t = 1.0 - c
+        return np.array([
+            [t*ux*ux + c,    t*ux*uy - s*uz, t*ux*uz + s*uy],
+            [t*ux*uy + s*uz, t*uy*uy + c,    t*uy*uz - s*ux],
+            [t*ux*uz - s*uy, t*uy*uz + s*ux, t*uz*uz + c   ],
+        ], dtype=np.float64)
+
+    def make_world_rot_channel(
+        bi: int,
+        times: list[float],
+        world_deltas: list[tuple[tuple[float, float, float], float]],
+    ) -> bytes:
+        """Rotate bone `bi` by world-space axis-angle deltas while preserving rest pose."""
+        R_local0 = _orthonormal_rot(bone_local_rest[bi])
+        R_world0 = _orthonormal_rot(bone_world_rest[bi])
         ch = bytearray()
         ch += struct.pack('<4I', bi, 1, 0, len(times))  # path=1 (rotation), interp=0 (linear)
         ch += struct.pack(f'<{len(times)}f', *times)
-        for dq in delta_quats:
-            q = quat_mul(q0, dq)
+        for axis, deg in world_deltas:
+            Rw_delta = _axis_angle_mat3(axis, deg)
+            # Local delta = R_world0^T @ Rw_delta @ R_world0; new local = R_local0 @ R_local_delta
+            R_local = R_local0 @ (R_world0.T @ Rw_delta @ R_world0)
+            q = mat3_to_quat(R_local)
             ch += struct.pack('<4f', float(q[0]), float(q[1]), float(q[2]), float(q[3]))
         return bytes(ch)
 
-    clips_data: list[tuple[str, float, list[bytes]]] = []
+    def build_clip(
+        cname: str,
+        dur: float,
+        times: list[float],
+        tracks: list[tuple[str, tuple[float, float, float], list[float]]],
+    ) -> tuple[str, float, list[bytes]]:
+        chs: list[bytes] = []
+        for bname, axis, degs in tracks:
+            bi = name_to_bi.get(bname)
+            if bi is not None:
+                chs.append(make_world_rot_channel(bi, times, [(axis, d) for d in degs]))
+        return (cname, dur, chs)
 
-    # Clip 1: idle (4.0s loop: gentle breathing + subtle head/spine sway)
-    idle_chs: list[bytes] = []
-    t_idle = [0.0, 1.0, 2.0, 3.0, 4.0]
-    for bname, axis, degs in [
-        ('Bip001_Spine',  (0.0, 0.0, 1.0), [0.0,  1.2, 0.0, -1.2, 0.0]),
-        ('Bip001_Spine1', (0.0, 0.0, 1.0), [0.0,  1.5, 0.0, -1.5, 0.0]),
-        ('Bip001_Spine2', (0.0, 1.0, 0.0), [0.0,  1.2, 0.0, -1.2, 0.0]),
-        ('Bip001_Neck',   (0.0, 1.0, 0.0), [0.0, -1.0, 0.0,  1.0, 0.0]),
-        ('Bip001_Head',   (0.0, 0.0, 1.0), [0.0,  2.0, 0.0, -2.0, 0.0]),
-    ]:
-        if bname in name_to_bi:
-            idle_chs.append(make_rot_channel(
-                name_to_bi[bname], t_idle, [axis_angle_quat(axis, d) for d in degs]
-            ))
-    clips_data.append(('idle', 4.0, idle_chs))
-
-    # Clip 2: nod (1.2s greeting nod)
-    nod_chs: list[bytes] = []
-    t_nod = [0.0, 0.35, 0.75, 1.2]
-    for bname, axis, degs in [
-        ('Bip001_Neck', (0.0, 0.0, 1.0), [0.0, 6.0, -2.0, 0.0]),
-        ('Bip001_Head', (0.0, 0.0, 1.0), [0.0, 10.0, -3.0, 0.0]),
-    ]:
-        if bname in name_to_bi:
-            nod_chs.append(make_rot_channel(
-                name_to_bi[bname], t_nod, [axis_angle_quat(axis, d) for d in degs]
-            ))
-    clips_data.append(('nod', 1.2, nod_chs))
-
+    clips_data: list[tuple[str, float, list[bytes]]] = [
+        # 1. idle: 4.0s gentle breathing & subtle upper-body sway
+        build_clip('idle', 4.0, [0.0, 1.0, 2.0, 3.0, 4.0], [
+            ('Bip001_Spine',      (1.0, 0.0, 0.0), [0.0,  1.2, 0.0, -1.0, 0.0]),
+            ('Bip001_Spine1',     (1.0, 0.0, 0.0), [0.0,  1.4, 0.0, -1.2, 0.0]),
+            ('Bip001_Spine2',     (0.0, 0.0, 1.0), [0.0,  1.2, 0.0, -1.2, 0.0]),
+            ('Bip001_Neck',       (0.0, 0.0, 1.0), [0.0, -1.0, 0.0,  1.0, 0.0]),
+            ('Bip001_Head',       (1.0, 0.0, 0.0), [0.0, -1.5, 0.0,  1.2, 0.0]),
+            ('Bip001_L_UpperArm', (0.0, 0.0, 1.0), [0.0,  1.8, 0.0, -1.2, 0.0]),
+            ('Bip001_R_UpperArm', (0.0, 0.0, 1.0), [0.0, -1.8, 0.0,  1.2, 0.0]),
+        ]),
+        # 2. nod: 1.2s greeting nod (pitch around world +X)
+        build_clip('nod', 1.2, [0.0, 0.35, 0.75, 1.2], [
+            ('Bip001_Neck', (1.0, 0.0, 0.0), [0.0,  7.0, -2.0, 0.0]),
+            ('Bip001_Head', (1.0, 0.0, 0.0), [0.0, 12.0, -3.0, 0.0]),
+        ]),
+        # 3. shake: 1.4s gentle head shake (yaw around world +Y)
+        build_clip('shake', 1.4, [0.0, 0.35, 0.7, 1.05, 1.4], [
+            ('Bip001_Neck', (0.0, 1.0, 0.0), [0.0,  6.0, -6.0,  4.0, 0.0]),
+            ('Bip001_Head', (0.0, 1.0, 0.0), [0.0, 14.0, -14.0, 9.0, 0.0]),
+        ]),
+        # 4. wave: 2.0s right-hand greeting wave
+        build_clip('wave', 2.0, [0.0, 0.4, 0.75, 1.1, 1.45, 2.0], [
+            ('Bip001_Spine2',     (0.0, 0.0, 1.0), [0.0,  3.0,  2.0,  3.0,  2.0, 0.0]),
+            ('Bip001_Head',       (0.0, 0.0, 1.0), [0.0, -5.0, -3.0, -5.0, -3.0, 0.0]),
+            ('Bip001_R_Clavicle', (0.0, 0.0, 1.0), [0.0, 10.0, 10.0, 10.0, 10.0, 0.0]),
+            ('Bip001_R_UpperArm', (0.0, 0.0, 1.0), [0.0, 62.0, 65.0, 60.0, 65.0, 0.0]),
+            ('Bip001_R_Forearm',  (0.0, 0.0, 1.0), [0.0, 48.0, 26.0, 52.0, 26.0, 0.0]),
+            ('Bip001_R_Hand',     (0.0, 0.0, 1.0), [0.0, 14.0, -14.0, 14.0, -10.0, 0.0]),
+        ]),
+        # 5. happy: 1.6s cheerful bounce & head tilt
+        build_clip('happy', 1.6, [0.0, 0.4, 0.8, 1.2, 1.6], [
+            ('Bip001_Spine1',     (1.0, 0.0, 0.0), [0.0, -4.0, 2.0, -4.0, 0.0]),
+            ('Bip001_Head',       (0.0, 0.0, 1.0), [0.0,  8.0, -8.0,  6.0, 0.0]),
+            ('Bip001_L_UpperArm', (0.0, 0.0, 1.0), [0.0, -10.0, 4.0, -10.0, 0.0]),
+            ('Bip001_R_UpperArm', (0.0, 0.0, 1.0), [0.0,  10.0, -4.0, 10.0, 0.0]),
+        ]),
+    ]
     anim_buf = bytearray(struct.pack('<I', len(clips_data)))
     for cname, dur, chs in clips_data:
         coff = add_str(cname)
