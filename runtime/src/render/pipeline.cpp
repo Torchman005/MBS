@@ -39,8 +39,6 @@ float4 ps_main(VSOut i):SV_TARGET {
 }
 )";
 }
-PUT 50.=50:
-    bd.ByteWidth = 512u * 64u;
 
 HRESULT renderer_create_pipeline(Renderer* r) {
     ID3DBlob* vs = nullptr;
@@ -70,7 +68,7 @@ HRESULT renderer_create_pipeline(Renderer* r) {
     bd.ByteWidth = sizeof(FrameConstants); bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     hr = r->device->CreateBuffer(&bd, nullptr, &r->frame_buffer);
     if (FAILED(hr)) return hr;
-    bd.ByteWidth = 256u * 64u;
+    bd.ByteWidth = 512u * 64u;
     hr = r->device->CreateBuffer(&bd, nullptr, &r->bone_buffer);
     if (FAILED(hr)) return hr;
     D3D11_SAMPLER_DESC sd = {}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;

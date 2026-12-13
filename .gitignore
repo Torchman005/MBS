@@ -28,6 +28,7 @@ secrets.*
 
 # ---- 构建产物 ----
 /build/
+/build_cmake/
 /out/
 /bin/
 /obj/
