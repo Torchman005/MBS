@@ -578,8 +578,8 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
                     continue
                 cenv = UnityPy.load(os.path.join(root, fn))
                 for obj in cenv.objects:
-                    if [invalid URL] == 'AnimationClip':
-                        d = [invalid URL]_typetree()
+                    if obj.type.name == 'AnimationClip':
+                        d = obj.read_typetree()
                         aname = d.get('m_Name', '')
                         if aname in wanted_names and aname not in acl_clips_raw:
                             tbuf = bytes(d.get('m_AclCompressedBuffer', {}).get('TransformBufferData', b''))
@@ -612,13 +612,13 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
                     out_bin = os.path.join(tmpd, f'{cname}.raw')
                     with open(in_bin, 'wb') as f:
                         f.write(tbuf)
-                    [invalid URL]([acl_exe, in_bin, out_bin, '30'], check=True)
+                    subprocess.run([acl_exe, in_bin, out_bin, '30'], check=True)
                     with open(out_bin, 'rb') as f:
-                        magic, nt, ns, _rate, dur = struct.unpack('<IIIff', [invalid URL](20))
+                        magic, nt, ns, _rate, dur = struct.unpack('<IIIff', f.read(20))
                         assert magic == 0x444C4341, f'bad acl_decode magic: {magic:#x}'
-                        flags = np.frombuffer([invalid URL](nt), dtype=np.uint8)
-                        times = np.frombuffer([invalid URL](ns * 4), dtype=np.float32)
-                        frames = np.frombuffer([invalid URL](ns * nt * 10 * 4), dtype=np.float32).reshape(ns, nt, 10)
+                        flags = np.frombuffer(f.read(nt), dtype=np.uint8)
+                        times = np.frombuffer(f.read(ns * 4), dtype=np.float32)
+                        frames = np.frombuffer(f.read(ns * nt * 10 * 4), dtype=np.float32).reshape(ns, nt, 10)
 
                     t_bytes = times.astype('<f4').tobytes()
                     t2_bytes = np.array([0.0, float(dur)], dtype='<f4').tobytes()
@@ -633,7 +633,7 @@ def build_petpack(assets_dir: str, out_path: str, max_tex: int = 1024) -> dict[s
                             norms = np.linalg.norm(qs, axis=1, keepdims=True)
                             qs = np.divide(qs, np.where(norms > 1e-8, norms, 1.0))
                             for k in range(1, ns):
-                                if float([invalid URL](qs[k], qs[k - 1])) < 0.0:
+                                if float(np.dot(qs[k], qs[k - 1])) < 0.0:
                                     qs[k] = -qs[k]
                             if float(np.min(np.abs(qs @ rest_q[bi]))) < 0.9999995:
                                 ch = bytearray(struct.pack('<4I', bi, 1, 0, ns))
